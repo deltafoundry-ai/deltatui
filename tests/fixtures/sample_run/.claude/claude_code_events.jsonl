@@ -1,0 +1,7 @@
+{"type": "tool_use", "tool_name": "Read", "timestamp": "2026-08-29T10:00:05Z"}
+{"type": "tool_use", "tool_name": "Edit", "timestamp": "2026-08-29T10:00:10Z"}
+{"type": "tool_result", "tool_name": "Edit", "is_error": true, "timestamp": "2026-08-29T10:00:12Z"}
+{"type": "user_prompt_submit", "timestamp": "2026-08-29T10:00:20Z"}
+{"type": "tool_use", "tool_name": "Bash", "timestamp": "2026-08-29T10:01:30Z"}
+{"type": "user_prompt_submit", "timestamp": "2026-08-29T10:01:35Z"}
+{"type": "tool_use", "tool_name": "Write", "timestamp": "2026-08-29T10:03:10Z"}

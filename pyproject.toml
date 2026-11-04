@@ -1,0 +1,25 @@
+[project]
+name = "delta-tui"
+version = "0.1.0"
+description = "A read-only terminal UI for Phoenix Factory build state — the third factory-built target."
+requires-python = ">=3.11"
+dependencies = [
+    "textual>=0.80",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "pytest-timeout>=2.0",
+]
+
+[project.scripts]
+delta-tui = "delta_tui.app:main"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["delta_tui*"]

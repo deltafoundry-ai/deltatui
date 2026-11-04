@@ -1,0 +1,618 @@
+# Strategic Directive: DeltaTui — Contract
+
+## 1. Project Goal
+
+Build `delta-tui`: a **read-only terminal UI** that shows the state of Phoenix Factory builds. It
+reads each build's event streams (§9) and shows three screens: a browser of the builds under a
+root, a per-milestone rollup of one build, and a chronological feed of one build's events. It
+re-reads on the `r` key and on a bounded interval poll. It never writes and never controls a
+build.
+
+## 2. Target Scope
+
+A small Python package (`delta_tui/`) with two layers:
+
+- **Data** (`data.py`) — read-only readers over a build's `.claude/` event streams: the
+  per-milestone rollup (§4.1), build discovery under a root (§4.3) and the event feed (§4.5).
+  Pure functions over parsed records; the only I/O is opening the stream files for reading.
+- **App** (`app.py`) — a Textual application with three screens: `SelectionScreen` (§4.4),
+  `RollupScreen` (§4.2) and `FeedScreen` (§4.6), refreshed per §4.7.
+
+Out of scope: any drill-in analytical screen (sizing, carry, quality, diverge), any write or
+build control, and pixel-snapshot tests (§6).
+
+## 3. Implementation Strategy
+
+A host-direct Python package (`delta_tui/`), tested with `pytest` on the host — no Docker. The
+dependency direction is `app.py` → `data.py`; `data.py` is a pure, self-contained read layer and
+is authored first so the app is built on a green, tested reader below it.
+
+The test fixtures under `tests/fixtures/` (§8) come with the project template, in the factory's
+stream format (§9). A milestone reads them and does not write, rename or regenerate them; the
+values §7.1 asserts are those fixtures' values.
+
+## 4. Bounding Box Constraints
+
+### 4.1 The Read-Only Data Layer (`delta_tui/data.py`)
+
+A pure, read-only reader over a project's `.claude/` event streams. It opens files
+**for reading only** and never writes, creates, or mutates anything on disk.
+
+#### 4.1.1 Data Models
+
+Two frozen-in-shape dataclasses:
+
+```python
+@dataclass
+class MilestoneWindow:
+    index: int
+    start: datetime
+    end: datetime | None
+    status: str
+    duration_s: float | None
+
+@dataclass
+class MilestoneRollup:
+    index: int
+    status: str
+    duration_s: float | None
+    tool_calls: int
+    errors: int
+    phases: int
+```
+
+`MilestoneRollup` is the row shape the app renders; its six fields (in this order)
+are the observable contract the view depends on.
+
+`@produces: DeltaTui/data.models`
+
+#### 4.1.2 Readers
+
+- `def read_jsonl(path: Path) -> list[dict]` — reads a JSONL file as UTF-8 and returns the
+  parsed records that are JSON objects. A byte that does not decode as UTF-8 is replaced
+  (`errors="replace"`), never raised: its line is then kept or skipped by the rules below.
+  A missing file returns `[]` (not an error); any other `OSError` (a directory in the file's place, a denied read) propagates. A line that
+  fails to parse as JSON, or parses to anything but an object, is skipped, not raised. This is the sole file-open in the module,
+  and it opens read-only.
+- `def resolve_event_sources(project_dir: Path, thread: str | None = None) -> tuple[Path, Path]`
+  — returns `(lifecycle_path, cli_events_path)` under `project_dir / ".claude"`.
+  `cli_events_path` is `claude_code_events.jsonl`. `lifecycle_path` is
+  `<thread>.jsonl` when `thread` is given, else the **most-recently-modified**
+  entry matching `*.jsonl` that is not `claude_code_events.jsonl` (a directory so named is a
+  candidate too, and `read_jsonl` then raises on it). Raises `FileNotFoundError`, with exactly
+  these messages: `.claude directory not found: <claude_dir>` when `project_dir / ".claude"` is not a
+  directory (absent, or a regular file); `Lifecycle file not found: <lifecycle_path>` when a given `thread`'s file does not
+  exist; `No lifecycle candidate found in <claude_dir>` when `thread` is `None` and no
+  candidate exists. Each `<…>` is the path's `str()`.
+- `def milestone_windows(lifecycle: list[dict]) -> list[MilestoneWindow]` — pairs
+  `MILESTONE_START` / `MILESTONE_END` records into windows, reading the records in file
+  order. Each `MILESTONE_START` first ends every window still open: that milestone was
+  interrupted (the Foreman writes no `END` for a killed milestone), so its window ends at this
+  `START`'s timestamp, with `status="interrupted"` and `duration_s=None`. A `MILESTONE_END`
+  closes the open window of its `milestone_index`, which takes the `END`'s `status` and
+  `duration_seconds`; an `END` with no open window for its index (one already interrupted
+  included) is discarded. A window still open after the last record is open (`end=None`,
+  `status=""`, `duration_s=None`). So windows never overlap: an interrupted window's end is the
+  next window's start. Records with no `timestamp` or no `milestone_index` are skipped. The
+  returned list is sorted by `start`.
+- `def build_rollup(lifecycle: list[dict], cli_events: list[dict]) -> list[MilestoneRollup]`
+  — one `MilestoneRollup` per window (in window order). For each window it counts,
+  over the CLI events whose `timestamp` falls within `[window.start, window.end]`
+  (or `>= window.start` when the window is open): `tool_calls` (`type ==
+  "tool_use"`), `errors` (`type == "tool_result"` with a truthy `is_error`, §9), and
+  `phases` (`type == "user_prompt_submit"` count). `status` and `duration_s` come from
+  the window.
+- `def load_rollup(project_dir: Path, thread: str | None = None) -> list[MilestoneRollup]`
+  — the single read-only entry the app calls: resolves the two sources, reads both
+  JSONL files, and returns `build_rollup(...)`. This is the "pull the workflow
+  data" operation the manual refresh invokes.
+
+Timestamps are parsed permissively: a trailing `Z` is treated as `+00:00`, and a
+naive datetime is assumed UTC. A `timestamp` that does not parse counts as absent: the record
+is skipped, and a CLI event with one falls in no window.
+
+`@produces: DeltaTui/data.readers`
+
+### 4.2 The Rollup App (`delta_tui/app.py`)
+
+A Textual application. This section is its first screen and its entry point; §4.4 and §4.6
+add the other two.
+
+#### 4.2.1 The Rollup Screen
+
+`RollupScreen(Screen)`:
+
+- `BINDINGS = [("r", "refresh", "Refresh"), ("q", "app.quit", "Quit")]`.
+- `__init__(self, project_dir: Path, thread: str | None = None)` — stores both.
+- `compose()` yields a `Header`, a `DataTable` (`id="rollup"`, **`cursor_type="none"`**),
+  and a `Footer`. The rollup is a read-only summary with no per-row action, so it MUST
+  NOT show a select-cursor (§4.7 cursor-affordance criterion).
+- `on_mount()` adds the columns `M#`, `Status`, `Duration`, `Tools`, `Errors`,
+  `Phases` to the table, then calls `_load`.
+- `def _load(self)` — clears the table, calls
+  `load_rollup(project_dir, thread)`, adds one row per `MilestoneRollup` (a plain redraw;
+  no cursor to preserve). An open window (empty `status`) renders
+  its status cell as `(open)` and its `duration_s` as `-`; any other window whose
+  `duration_s` is `None` renders `-` too, and a set `duration_s` renders as `"{:.1f}s"`. If
+  `load_rollup` raises `OSError` (`FileNotFoundError` included), the table shows a single
+  explanatory row and returns without crashing the app. That row
+  has this **exact** six-cell layout: `M# = "-"`, `Status = str(exc)` (the
+  exception message), and each of the remaining four cells (`Duration`, `Tools`,
+  `Errors`, `Phases`) `= "-"` — i.e. `table.add_row("-", str(exc), "-", "-", "-", "-")`.
+  The exception message occupies the `Status` column; no other column carries it.
+- `def action_refresh(self)` — re-reads by calling `_load` again. The manual `r`
+  keypress is always a force-refresh; §4.7 (M4) adds an optional bounded interval
+  poll that shares this same `_load` read path.
+
+`@produces: DeltaTui/app.rollup_screen`
+
+#### 4.2.2 App and Entry Point
+
+- `DeltaTuiApp(App)` — `TITLE = "Delta TUI"`; `__init__(self, project_dir: Path,
+  thread: str | None = None, **kwargs)`; `on_mount` pushes a single
+  `RollupScreen(project_dir, thread)`.
+- `def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace` —
+  `--project <path>` (default `"."`) and `--thread <name>` (optional).
+- `def build_app(argv: list[str] | None = None) -> DeltaTuiApp` — parses args and
+  constructs the app with the resolved `Path(project)` and `thread`.
+- `def main(argv: list[str] | None = None) -> int` — `build_app(argv).run()`, then
+  `return 0`. It is a **sync** `main` (its body awaits nothing — `App.run()` is
+  blocking), paired with `if __name__ == "__main__": sys.exit(main())`.
+
+`@produces: DeltaTui/app.entry`
+
+### 4.3 Project Discovery (`delta_tui/data.py`)
+
+Extends the read-only data layer with build-workspace discovery — still read-only,
+still `read_jsonl`-only for file contact.
+
+```python
+@dataclass
+class ProjectInfo:
+    name: str            # the project subdirectory name
+    path: Path           # the project directory
+    milestones: int      # number of milestone windows found (0 if none/unreadable)
+    latest_status: str   # status of the newest window; "" if open or none
+    modified: float      # mtime of the newest .claude/*.jsonl — the sort key
+```
+
+- `def list_projects(root: Path) -> list[ProjectInfo]` — one `ProjectInfo` per
+  immediate subdirectory of `root` that contains a `.claude/` directory, sorted by
+  `modified` **descending** (most-recently-active first), ties by `name` ascending. For each project it reads
+  the rollup (`load_rollup(path)`, `thread=None`) to fill `milestones` (row count)
+  and `latest_status` (the `status` of the last window, `""` when that window is open
+  or there are no windows). `modified` is `0.0` when the `.claude/` holds no `*.jsonl`, so
+  such a project sorts last. A subdirectory without `.claude/` is skipped (not raised), and so
+  is one that cannot be checked for a `.claude/` (its `stat` fails): the others still list. Any
+  `OSError` while reading one project (`FileNotFoundError` included, and a `stat` that fails)
+  degrades that project only, to `milestones=0`, `latest_status=""`: the other projects still
+  list. `root` is read only; a `root` that cannot be listed raises its `OSError`.
+
+`@produces: DeltaTui/data.discovery`
+
+### 4.4 The Selection Screen (`delta_tui/app.py`)
+
+`SelectionScreen(Screen)` — the top-level project browser (the new default view):
+
+- `BINDINGS = [("r", "refresh", "Refresh"), ("q", "app.quit", "Quit")]`.
+- `__init__(self, root: Path, refresh_interval: float = 2.0)` — stores both.
+- `compose()` yields `Header`, a `DataTable` (`id="projects"`, **`cursor_type="row"`**),
+  `Footer`. The row cursor is present BECAUSE selecting a row drills into that project
+  (`on_data_table_row_selected` below) — an actionable cursor, per the §4.7 criterion.
+- `on_mount()` adds columns `Project`, `Milestones`, `Status`, calls `_load`, and calls
+  `self.set_interval(self.refresh_interval, self._load)` **iff `self.refresh_interval > 0`**
+  (§4.7). This is the browser's one timer.
+- `def _restore_cursor(table: DataTable, prev: Coordinate | None) -> None` — a module-level
+  helper: re-seats the cursor at `prev`, its row clamped into the table's rows; `None` or an
+  empty table leaves the cursor as it is.
+- `def _load(self)` — captures `table.cursor_coordinate`, clears the table, calls `list_projects(root)`,
+  adds one row per `ProjectInfo` (`name`, `str(milestones)`, and the status cell: `latest_status`
+  when set, `(open)` when it is `""` and `milestones > 0` (the newest window is still open, so
+  the build is running), `(none)` when there are no windows)
+  keyed on the project `name`, and re-seats the cursor with `_restore_cursor(table, prev)` (§4.7
+  cursor preservation — this is what keeps the browser navigable under the interval poll). An empty root shows one row
+  `(f"(no projects under {self.root})", "-", "-")`: the root's `str()`, never the text `<root>`.
+  If `list_projects` raises `OSError`, the one row is `(f"(cannot list {self.root})", "-", "-")`,
+  never the empty-root row.
+- `def action_refresh(self)` — re-reads via `_load`.
+- `def on_data_table_row_selected(self, event)` — resolves the selected
+  `ProjectInfo` by row key and `self.app.push_screen(RollupScreen(info.path,
+  refresh_interval=self.refresh_interval))`. A row with no key (the empty-root or cannot-list
+  row) selects nothing: the handler returns and no screen is pushed.
+
+App-entry changes (extend §4.2.2):
+- `parse_arguments` gains `--root <path>` (default `"."`, a string like `--project`'s;
+  `build_app` wraps it in `Path`) and `--refresh-interval <float>`
+  (default `2.0`; `0` disables the interval, §4.7), and changes the `--project` default from
+  `"."` to **`None`** (so "not given" is detectable).
+- `DeltaTuiApp.__init__(self, project_dir: Path | None = None, thread: str | None = None,
+  root: Path | None = None, refresh_interval: float = 2.0, **kwargs)`: `**kwargs` still passes
+  to `App.__init__`. `on_mount` pushes `RollupScreen(project_dir, thread, refresh_interval=…)` when `project_dir`
+  is set, else `SelectionScreen(root, refresh_interval=…)`.
+- `RollupScreen.__init__` (§4.2.1) gains `refresh_interval: float = 2.0` and stores it:
+  `__init__(self, project_dir: Path, thread: str | None = None, refresh_interval: float = 2.0)`.
+  `project_dir` stays a required `Path`; only `DeltaTuiApp`'s is optional.
+- `RollupScreen` gains `("escape", "back", "Back")`, whose `action_back` pops it back to the
+  browser. Its `check_action` returns `False` for `back` unless a `SelectionScreen` is on the
+  app's screen stack, and `True` for every other action. In project mode there is no browser to return to, so the binding is hidden
+  from the footer and `escape` does nothing.
+- `build_app`: `--project X` → project mode (open on `RollupScreen`); no `--project`
+  → browser mode (open on `SelectionScreen(root)`). Both modes pass `refresh_interval`.
+  `main` stays sync (§5.3).
+
+`@produces: DeltaTui/app.selection_screen`
+
+### 4.5 The Feed Data (`delta_tui/data.py`)
+
+The feed readers (still read-only).
+
+```python
+@dataclass
+class FollowEvent:
+    kind: str            # "milestone_start"|"milestone_end"|"tool"|"prompt"|"stop"
+    ts: datetime
+    milestone: int | None
+    label: str = ""
+    phase: int | None = None
+    is_error: bool = False
+```
+
+- `def attribute_milestone(ts: datetime, windows: list[MilestoneWindow]) -> int | None`
+  — the `index` of the first window, in start order, with `start <= ts <= end` (an open
+  window has no end), else `None`.
+- `def build_feed(lifecycle: list[dict], cli_events: list[dict]) -> list[FollowEvent]`
+  — the chronological merge: `MILESTONE_START`/`END` → `milestone_start`/`milestone_end`,
+  whose `milestone` is the record's own `milestone_index` (the END's `label` is its `status`;
+  a record §4.1.2 skips is skipped here too); every CLI event's `milestone` is
+  `attribute_milestone(ts, windows)`. CLI `tool_use` → `tool` (`label` = the record's
+  `tool_name`, §9); `tool_result` with a truthy `is_error` → `tool` with `is_error=True`
+  and `label` = its `tool_name` (a **successful** `tool_result` emits NOTHING — its
+  `tool_use` already ticked);
+  `user_prompt_submit` → `prompt`, whose per-milestone ordinal capped at 3 becomes
+  `phase`; `stop` → `stop`. Sorted by `ts`.
+- `def load_feed(project_dir: Path, thread: str | None = None) -> list[FollowEvent]`
+  — the read-only entry: resolve sources, read both JSONL, return `build_feed(...)`.
+
+`@produces: DeltaTui/data.feed`
+
+### 4.6 The Feed Screen (`delta_tui/app.py`)
+
+`FeedScreen(Screen)` — the chronological event view for one build:
+
+- `BINDINGS = [("r", "refresh", "Refresh"), ("q", "app.quit", "Quit"),
+  ("escape", "app.pop_screen", "Back")]`.
+- `__init__(self, project_dir: Path, thread: str | None = None,
+  refresh_interval: float = 2.0)`; a private `self._seen = 0` cursor.
+- `compose()` yields `Header`, a `DataTable` (`id="feed"`, **`cursor_type="none"`**, columns
+  `Time`, `M#`, `Event`), `Footer`.
+- `on_mount()` adds the columns, calls `_load`, and wires the interval per §4.7.
+- `def _load(self)` — calls `load_feed(project_dir, thread)` and **appends only the
+  events past `self._seen`** (incremental — it does NOT `clear()` the table),
+  advancing `self._seen` to the new length. Each appended row renders `ts` as
+  `HH:MM:SS`, the milestone (`M{n}` or `-`), and a per-kind label (`▶ START` /
+  `◼ END (<status>)` / `· <tool>` / `✗ <tool>` when `is_error` / `↓ prompt
+  [Phase n]` / `stop`). An `OSError` (`FileNotFoundError` included) appends one explanatory row,
+  `("-", "-", str(exc))`, and appends nothing more.
+  That row is appended ONCE per run of failing loads: while loads keep failing, no further
+  row is appended; a successful load ends the run (it appends the events past `_seen`), and
+  the next failure appends one row again. Because the feed is append-only, refresh never rebuilds it and never
+  loses scroll position.
+- **The feed follows its bottom.** `_load` reads `table.is_vertical_scroll_end` before it
+  appends, and, when that was true, calls `table.scroll_end(animate=False)` after, on a failed
+  load as on a successful one, so an error row at the bottom is followed too. So the feed
+  opens on its newest row and keeps the newest row in view while the view is at the bottom. Once
+  the view is scrolled up, an append does NOT move it; scrolled back to the bottom, it follows
+  again.
+- `def action_refresh(self)` — re-reads via `_load` (appends new events only).
+- `RollupScreen` gains `("f", "feed", "Feed")` whose `action_feed` pushes
+  `FeedScreen(self.project_dir, self.thread, refresh_interval=self.refresh_interval)`.
+
+`@produces: DeltaTui/app.feed_screen`
+
+### 4.7 The Auto-Refresh Model (`delta_tui/app.py`)
+
+Refresh is read-only re-reading on TWO triggers: the manual `r` keypress (always),
+and an optional bounded interval poll. There is NO filesystem-watch and NO new
+runtime dependency — the poll is Textual's core `set_interval` (§5.4).
+
+- `--refresh-interval` (§4.4) sets the interval: `0` disables it, leaving manual `r` only.
+  Every screen, `FeedScreen` included, takes it as `refresh_interval`.
+- `RollupScreen` and `FeedScreen`, in `on_mount`, call
+  `self.set_interval(self.refresh_interval, self._load)` **iff
+  `self.refresh_interval > 0`**; `SelectionScreen` already makes the same call (§4.4). Each
+  screen schedules exactly one such timer. The callback is the same `_load` the `r` action
+  calls — interval and keypress share one read path.
+- **Cursor-affordance criterion (a standing rule for this read-only TUI profile):** a
+  `DataTable` may display a select-cursor ONLY if that cursor is tied to an action.
+  A screen whose rows are actionable keeps its cursor; a screen whose rows are inert
+  read-out sets `cursor_type="none"`. A visible cursor with no bound action is a
+  usability bug — it advertises a drill-in that does not exist. Concretely:
+    - `SelectionScreen` (`#projects`) — rows ARE actionable (`on_data_table_row_selected`
+      drills into the project), so `cursor_type="row"`. Because its `_load` clear+rebuilds
+      under the interval poll, it **MUST preserve the cursor across the rebuild**: capture
+      `table.cursor_coordinate` before `clear()`, re-seat it after re-adding rows, clamped
+      into the new row range (§4.4's `_restore_cursor(table, prev)`). Without this
+      the poll snaps the cursor to row 0 every tick and only the first project is selectable.
+    - `RollupScreen` (`#rollup`) — rows are an inert milestone summary (no per-row action),
+      so `cursor_type="none"`; its `_load` is a plain clear+rebuild with no cursor to keep.
+    - `FeedScreen` (`#feed`) — rows are an inert read-out of events (no per-row action), so
+      `cursor_type="none"`; the arrow keys, `pageup` and `pagedown` scroll it. It is append-only
+      and never `clear()`s, and it follows its bottom (§4.6).
+- `main` stays **sync** (§5.3): `set_interval` schedules on the event loop that
+  `App.run()` already drives — no `await` in our code, no thread.
+
+`@produces: DeltaTui/app.auto_refresh`
+
+## 5. Core Requirements (Detail)
+
+### 5.1 Read-only: the data layer never writes
+
+`data.py`'s only filesystem contact is `read_jsonl` opening files for reading. No
+function in the module writes, creates, deletes, or mutates any path. Running the
+app against a project leaves that project's files byte-for-byte unchanged (§7.1
+asserts this against the fixture).
+
+### 5.2 Refresh model: read-only re-reads, manual + bounded interval, no fs-watch
+
+Refresh is read-only re-reading (never a write) on two triggers: the manual `r`
+keypress — always available on every screen — and, when `--refresh-interval > 0`
+(default 2.0s), a bounded interval poll via core `set_interval` (§4.7). Both call the
+same `_load`. There is NO filesystem-watch / inotify streaming and NO background
+thread. The manual `r` baseline shipped with the rollup screen (§4.2.1); the interval
+poll (§4.7) generalizes it across all screens. `--refresh-interval 0` reduces the app
+to manual-only — the manual path is a strict subset of the interval path, never a
+separate mechanism.
+
+### 5.3 Canonical CLI signature — sync `main`
+
+`parse_arguments(argv: list[str] | None = None)` and `main(argv: list[str] | None =
+None) -> int`. `main` is **sync** (`sys.exit(main())`), because its body only calls
+the blocking `App.run()` and awaits nothing — `set_interval` (§4.7) schedules on the
+loop `App.run()` already drives, so it adds no `await` in our code. `async def main`
++ `asyncio.run` would be gratuitous ceremony here.
+
+### 5.4 Dependency profile: `textual` only (no refresh/stream deps)
+
+The sole runtime dependency is `textual` (its `set_interval`, `DataTable`, screens,
+and `run_test` pilot). Liveness MUST NOT add a filesystem-watch library (`watchdog`,
+`inotify`), an async-IO stack, or any other runtime dependency — interval polling is
+core Textual. Dev-only deps are `pytest`, `pytest-asyncio`, and `pytest-timeout`.
+
+## 6. Anti-Patterns (binary proscriptions)
+
+- Do NOT write, create, or mutate any file — every reader and every screen is
+  strictly read-only (§5.1).
+- Do NOT add a filesystem-watch / inotify / `watchdog` refresh, an async-IO stack, or
+  any new runtime dependency for liveness. The only two refresh mechanisms are the
+  manual `r` action and core Textual `set_interval` (§4.7, §5.4).
+- Do NOT clear-and-rebuild the FEED table on refresh — the feed is append-only; append
+  only events past the `_seen` cursor so scroll position survives (§4.6). (The summary
+  tables — projects, rollup — MAY rebuild.)
+- Do NOT reconstruct in the app a value `data.py` already returns (rollup fields,
+  status, duration, feed labels) — render what the dataclasses carry.
+- Do NOT let a missing `.claude` directory, or a stream that is missing or cannot be read,
+  crash ANY screen — each degrades to a single explanatory row.
+- Do NOT declare `async def main` — the body awaits nothing; `set_interval` schedules
+  on the running loop (§5.3).
+- Do NOT add a pixel-snapshot milestone or snapshot test (`pytest-textual-snapshot` or
+  similar). Behaviour is tested with headless `run_test` pilots (§7.1).
+
+## 7. Acceptance Criteria
+
+### 7.1 Automated Verification
+
+- `pytest` completes with 0 failures and no timeouts, collecting a **non-zero**
+  number of tests (a zero-collection run is a FAIL).
+- **Data layer** (against the committed fixture
+  `tests/fixtures/sample_run/`, a project dir with a `.claude/` holding a
+  lifecycle JSONL and `claude_code_events.jsonl`, both in the factory's field names, §9):
+  - `milestone_windows` pairs starts/ends correctly and yields an open window
+    (`end is None`) for the last start, with no matching end. REQUIRED, by property, on
+    synthetic records: `START 1`, `START 2`, a `tool_use` between them and one inside window 2,
+    `END 2` (no `END 1`) give window 1 ending at `START 2`'s timestamp with status
+    `"interrupted"`; `build_rollup` counts one tool call in each row; `build_feed` attributes
+    the second tool event to `M2`. The window and the rollup count hold the same way when the
+    later `START` has the same index (a resumed milestone).
+  - `build_rollup` returns one row per window, in order, with the fixture's
+    expected values (the committed `sample_run` fixture yields exactly three rows):
+
+    | index | status     | duration_s | tool_calls | errors | phases |
+    |-------|------------|------------|------------|--------|--------|
+    | 1     | `complete` | 42.5       | 2          | 1      | 1      |
+    | 2     | `complete` | 63.0       | 1          | 0      | 1      |
+    | 3     | `""` (open)| `None`     | 1          | 0      | 0      |
+  - `resolve_event_sources` raises `FileNotFoundError` when `.claude` is absent
+    (point it at a `tmp_path`), and picks the newest lifecycle file when `thread`
+    is `None`.
+  - `read_jsonl` returns `[]` for a missing path, skips an unparseable line, and raises
+    `OSError` when the path is a directory. REQUIRED, by property: a file holding bytes that
+    are not UTF-8 does not raise; a line that is not JSON once decoded is skipped, and a
+    record whose string holds such a byte is kept, the byte read as `U+FFFD`.
+  - **File order and the orphan `END` (§4.1.2)** — REQUIRED, by property: an `END` alone
+    yields no window; and `START 1`, `START 2`, `END 2`, `END 1` give window 1 ending at
+    `START 2`'s timestamp as `"interrupted"` with `duration_s` `None`, window 2 complete with
+    its own `END`'s values, and no third window: the late `END 1` is discarded.
+  - **An unparseable timestamp (§4.1.2)** — REQUIRED, by property: a `MILESTONE_START` whose
+    `timestamp` is `"not-a-time"` yields no window, and a CLI `tool_use` with that timestamp is
+    counted in no rollup row and gives no feed event.
+  - **The three `FileNotFoundError` messages (§4.1.2)** — REQUIRED, by property: each of the
+    three conditions raises with its exact message, the `<…>` filled with the path; a `.claude`
+    that is a regular file raises the first message, with and without a `thread`.
+  - **Read-only:** capture the fixture files' bytes (or mtimes) before and after
+    `load_rollup`; assert they are unchanged.
+- **App** (headless, via Textual's `async with app.run_test() as pilot`):
+  - After mount, the `#rollup` `DataTable` has `row_count` equal to the fixture's
+    window count.
+  - Pressing `r` (`await pilot.press("r")`) re-reads and leaves the table
+    populated (idempotent read — same row count). REQUIRED, by property: on a stream holding
+    one `START`, a matching `END` appended after mount shows in that row after `r`.
+  - Pressing `q` quits: the binding action is `app.quit` (NOT a bare `quit`, which
+    resolves against the screen namespace and no-ops — `action_quit` lives on the
+    `App`). Assert on **every** screen (rollup, browser, feed) that `q` reaches
+    `App.action_quit` (e.g. spy it and `await pilot.press("q")`).
+  - Pointing the app at a `tmp_path` with no `.claude` yields the single
+    explanatory row instead of a crash.
+  - REQUIRED, by property: on the interrupted records above, the interrupted window's `#rollup`
+    row shows `Status` `interrupted` and `Duration` `-`.
+- **Project discovery (§4.3)** — against the committed multi-project fixture
+  `tests/fixtures/sample_root/` (two project subdirs, each with a `.claude/`):
+  `list_projects(sample_root)` returns exactly those two (a sibling subdir WITHOUT a
+  `.claude/` is skipped), each with `milestones`/`latest_status` filled from its rollup
+  (`alpha` → 2 / `complete`, `beta` → 1 / `""` open). Because git does not preserve
+  mtime, the newest-first ORDER is asserted deterministically: copy the fixture into
+  `tmp_path` and `os.utime` the two projects' `.claude/*.jsonl` to known, distinct
+  times, then assert the newer project sorts first. `list_projects` leaves the fixtures
+  unchanged (read-only). REQUIRED, by property: in a root holding a copy of `sample_root` plus a
+  subdirectory whose own permissions forbid a `stat` inside it (`chmod 000`, holding a `.claude/`),
+  `list_projects` returns `alpha` and `beta` and does not raise.
+  REQUIRED, by property: projects created in the order `zeta`, `beta`,
+  `alpha`, `gamma`, whose streams share one mtime, list as `alpha`, `beta`, `gamma`, `zeta`.
+  REQUIRED, by property: a project whose `.claude/` holds no
+  `*.jsonl` has `modified == 0.0` and `milestones == 0`, and sorts after a project that has a
+  stream. REQUIRED, by property: in a root holding a copy of `sample_root` plus a project whose
+  lifecycle stream cannot be read (e.g. its `.claude/` holds a directory named
+  `gamma-thread.jsonl`), `list_projects` returns all three projects, that one with
+  `milestones == 0` and `latest_status == ""`; the browser shows it as `0` / `(none)` beside
+  `alpha` and `beta`; and its rollup and its feed each show one explanatory row, not a crash.
+- **Selection screen (§4.4)** — headless pilot: mounting `build_app(["--root",
+  "<sample_root>", "--refresh-interval", "0"])` shows one `#projects` row per project;
+  an empty `tmp_path` root shows the single row whose first cell equals
+  `f"(no projects under {tmp_path})"`, and a `--root` that does not exist shows the single row
+  whose first cell equals `f"(cannot list {root})"`; selecting a row
+  pushes a `RollupScreen` (assert `isinstance(app.screen, RollupScreen)` after
+  `pilot.press("enter")`). REQUIRED, by property: on an empty root, `enter` on the
+  `(no projects…)` row leaves a `SelectionScreen` as the active screen. REQUIRED, by property:
+  `enter` on a project and then `escape` makes the same `SelectionScreen` active again, with its
+  cursor on that project; in project mode (`--project`), `escape` leaves the `RollupScreen`
+  active, and its `check_action("back", ())` is `False`. REQUIRED, by property: the status
+  cell reads `(open)` for `sample_root`'s `beta` (one window, still open), `(none)` for a
+  project whose `.claude/` holds no stream, and `complete` for `alpha`.
+- **Feed data (§4.5)** — `build_feed` on `sample_run` returns events in `ts` order, and its
+  error `tool_result` contributes a `tool` event with `is_error=True`. Two properties need
+  synthetic record lists, because `sample_run` has no successful `tool_result` and one prompt per
+  window: a successful `tool_result` contributes NO event; and four `user_prompt_submit`
+  records in one window map to `phase` values `[1, 2, 3, 3]`. `load_feed` leaves the fixture
+  unchanged (read-only). REQUIRED, by property: on the interrupted records, the
+  `milestone_start` event of `START 2` has `milestone == 2`, and a `tool_use` stamped exactly at
+  `START 2`'s instant (added for this test only) is attributed to `M1`, the first window in
+  start order that contains it.
+- **The factory's field names (§9)** — three REQUIRED tests, each specified by the
+  PROPERTY it asserts and NOT by a test name (names are the builder's):
+  1. a `tool_use` event's feed label is its `tool_name`; a record that names its tool
+     only as `toolName` gets the empty label `""`;
+  2. an error `tool_result`'s feed event carries that record's `tool_name` as its label
+     (on `sample_run`: exactly one error event, labelled `Edit`); an `is_error: true` record
+     that names its tool only as `toolName` gives an error event labelled `""`;
+  3. `build_rollup` counts a `tool_result` as an error by `is_error` alone: a record
+     with only `isError: true` is not counted.
+- **Feed screen (§4.6)** — headless pilot: mounting the feed shows one `#feed` row
+  per event; pressing `r` with no new events appends nothing (row_count unchanged —
+  incremental, no duplication); `f` from a `RollupScreen` pushes a `FeedScreen`.
+  REQUIRED, by property (§4.6), on a feed with more rows than fit in the pilot's screen (read the
+  scroll position after `await pilot.pause()`, since `scroll_end` lands after a refresh): after
+  mount, `scroll_y == max_scroll_y > 0`; after events are appended and `r` is pressed, it is at the
+  new `max_scroll_y`; after `up`, an append and `r` leave `scroll_y` unchanged; after `ctrl+end`,
+  an append and `r` bring it to the new `max_scroll_y`.
+  The error row (§4.6) — three REQUIRED tests, each specified by the PROPERTY it asserts and
+  NOT by a test name: (1) a feed on a `tmp_path` with no `.claude` shows one row after
+  mount and still one after two more `r` presses; (2) when the stream then appears (copy
+  `sample_run/.claude` in) and `r` is pressed, the rows are that one error row plus one per
+  event; (3) fail, succeed, then fail twice: the rows are 1 + the events + 1.
+- **Auto-refresh (§4.7)** — with `--refresh-interval 0` no interval is scheduled and
+  manual `r` still works; with a positive interval each screen (browser, rollup, feed) wires
+  exactly one `set_interval` to `_load` (assert e.g. via a spy/monkeypatched `_load` invoked after advancing the
+  Textual clock, or that a timer is registered). Read-only holds under interval
+  refresh. **Cursor affordance (§4.7):** `SelectionScreen`'s `#projects` table is
+  `cursor_type="row"` (actionable) and preserves the cursor across a `_load` tick —
+  move it off row 0, call `_load`, it stays put (not snapped to 0); a stale index past
+  the new end clamps into range without crashing. `RollupScreen`'s `#rollup` table is
+  `cursor_type="none"` (inert summary — no misleading select-cursor), and so is `FeedScreen`'s
+  `#feed` table (inert read-out).
+### 7.2 Verification Gate (mapped to no milestone)
+
+Run by the Project Architect on a finished build whose suite is green; the coding agent does not
+run it. Each step states what it checks, and the gate script is the architect's. A failure is
+fixed by amending this contract, never by editing the built code.
+
+1. **Rebuild differential.** Diff the build's `delta_tui/` and `tests/` against this
+   repository's. A behaviour this contract prescribes that the build lacks is a finding. A
+   difference inside a silence is recorded, not failed.
+2. **Real factory builds.** Over every build under the factory's `data/` that has a lifecycle
+   stream (§9): `load_rollup` returns one row per `MILESTONE_START` record that has a
+   `timestamp` and a `milestone_index`; every feed `tool` event whose record carries a
+   `tool_name` has that name as its label; `build_app(["--root", <data>, "--refresh-interval",
+   "0"])` mounts one `#projects` row per subdirectory with a `.claude/` (§4.3), a build with no
+   lifecycle stream showing `0` / `(none)`; and every stream file's bytes are unchanged
+   afterwards.
+3. **A growing stream.** Copy one real build to a temporary directory and mount its feed. Append
+   events to its streams: one `r` appends exactly the new events, and the feed's view is at its
+   bottom after mount and after the `r`. Then append a lone
+   `MILESTONE_START` to the copy's lifecycle stream: a browser over the temporary directory shows
+   that build's status as `(open)`. On the browser over the real root, move the cursor off row 0:
+   a `_load` leaves it on the same project, and `enter` then `escape` makes the same browser
+   active again, with its cursor on that project.
+4. **Packaging.** In a fresh virtual environment, `pip install -e .` succeeds and
+   `delta-tui --help` exits 0.
+5. **Human Verification Gate (Post-QA).**
+   - **Trigger:** steps 1–4 pass.
+   - **Action:** in a real terminal, run the build's own `delta-tui`
+     (`<build>/.venv/bin/delta-tui --root <framework>/data`) while another factory build runs.
+     That build is a to-do subject build (the `TodoCli` directive, built unchanged and never
+     promoted), started for the step with `delta init todo-<NN>-<N> --source <todo-cli checkout>
+     --template todo`, `delta plan` and `delta run`, unless another factory build is already
+     running. The gate report's step-5 row names the build watched.
+   - **Success:** the browser lists the running build first, with status `(open)`; `enter`
+     opens its rollup and `f` its feed; the feed opens on its newest row, grows at the bottom as
+     the build runs and keeps the newest row in view, and holds still once scrolled up; `escape` goes back
+     from the feed to the rollup and from the rollup to the browser; the browser keeps its cursor
+     across refreshes; `q` quits from every screen.
+   - **Integration harness:** steps 2 and 3 are its automated half.
+
+## 8. Structure
+
+```
+delta_tui/__init__.py         # exports the data models + readers
+delta_tui/data.py             # §4.1 rollup + §4.3 discovery + §4.5 feed (read-only)
+delta_tui/app.py              # §4.2 Rollup / §4.4 Selection / §4.6 Feed screens
+                              #   + §4.7 auto-refresh + DeltaTuiApp / entry
+tests/test_data.py            # §4.1/§4.3/§4.5 coverage (fixture-backed, read-only assert)
+tests/test_app.py             # §4.2/§4.4/§4.6/§4.7 coverage (headless run_test pilot)
+pyproject.toml                # dep: textual; dev: pytest, pytest-asyncio, pytest-timeout
+pytest.ini                    # pythonpath = . ; testpaths = tests ; asyncio_mode = auto ; --timeout=10
+```
+
+The fixtures come with the template (§3), in the factory's format (§9):
+
+```
+tests/fixtures/sample_run/.claude/sample-thread.jsonl          # one build: lifecycle (3 windows, the third open)
+tests/fixtures/sample_run/.claude/claude_code_events.jsonl     # one build: hook log
+tests/fixtures/sample_root/alpha/.claude/alpha-thread.jsonl    # a root: alpha, 2 complete windows
+tests/fixtures/sample_root/alpha/.claude/claude_code_events.jsonl
+tests/fixtures/sample_root/beta/.claude/beta-thread.jsonl      # beta, 1 open window
+tests/fixtures/sample_root/beta/.claude/claude_code_events.jsonl
+tests/fixtures/sample_root/notaproject/notes.txt               # a subdirectory with no .claude/
+```
+
+## 9. The Factory Interface (what this target reads)
+
+delta-tui reads a Phoenix Factory build's output and nothing else. It imports no factory code. It
+reads only the items below, and a change to any of them is a change in both repositories, made
+through a request (`REQUEST_tui_<topic>.md` in the factory's `.ai/reports/`).
+
+| item | form | producer |
+|---|---|---|
+| a build root | a directory whose immediate subdirectories are builds (`<framework>/data/`) | the factory's `init` |
+| the lifecycle stream | `<build>/.claude/<thread>.jsonl`, one flat JSON object per line | the Foreman |
+| the hook log | `<build>/.claude/claude_code_events.jsonl`, one flat JSON object per line | the event hook the factory's `init` installs in every build |
+
+**Lifecycle stream keys read:** `event_type` (`MILESTONE_START` or `MILESTONE_END`),
+`milestone_index` (int), `timestamp` (ISO 8601); on `MILESTONE_END` also `status` (str) and
+`duration_seconds` (float).
+
+**Hook log keys read:** `type` (`tool_use`, `tool_result`, `user_prompt_submit` or `stop`),
+`timestamp` (ISO 8601); `tool_name` (str) on `tool_use` and `tool_result`; `is_error` (bool) on
+`tool_result`.
+
+No other key is read. A camelCase spelling (`toolName`, `isError`) is not one of these keys and
+is not read. An absent `tool_name` reads as `""`, and an absent `is_error` as false; a
+lifecycle record without `timestamp` or `milestone_index` is skipped (§4.1.2).
