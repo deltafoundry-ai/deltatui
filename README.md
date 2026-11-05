@@ -6,42 +6,50 @@ shows three screens:
 
 - **Browser:** the builds under a root, most recently active first, with each one's milestone
   count and latest status.
-- **Rollup:** one build's milestones: status, duration, tool calls, errors and phases.
+- **Rollup:** one build's milestones: status, duration, tool calls, errors and phases (the
+  prompts in each milestone).
 - **Feed:** one build's events in time order: milestone starts and ends, tool calls, failed tool
-  calls, prompts. It opens on the newest event and follows new ones at the bottom; once
-  you scroll up, it holds still until you scroll back down.
+  calls, prompts and stops. It opens on the newest event and follows new ones at the bottom;
+  once you scroll up, it holds still until you scroll back down.
 
 It re-reads when you press `r` and every 2 seconds by default. It never writes and never controls
-a build.
+a build. A stream that is missing or cannot be read does not crash a screen: the rollup and the
+feed show one explanatory row, and the browser lists that build with no milestones.
 
 ## Run
 
+Requires Python 3.11 or later.
+
 ```bash
-python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
+python3.11 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 .venv/bin/delta-tui --root /path/to/framework/data      # the browser over every build there
 .venv/bin/delta-tui --project /path/to/a/build          # one build's rollup
 .venv/bin/delta-tui --project /path/to/a/build --thread <thread-id>   # a specific lifecycle stream
-.venv/bin/delta-tui --refresh-interval 0                # refresh on `r` only
+.venv/bin/delta-tui --root /path/to/framework/data --refresh-interval 0   # refresh on `r` only
 ```
 
-`--root` defaults to `.`, and `--refresh-interval` to `2.0` seconds.
+`--root` defaults to `.`, and `--refresh-interval` to `2.0` seconds. A thread id is the name of
+a lifecycle stream under the build's `.claude/`, without `.jsonl`; without `--thread`, the newest
+stream is read.
 
-Keys: `enter` open a build (browser) · `f` its feed (rollup) · `escape` back (feed) ·
-`r` refresh · `q` quit.
+Keys: `enter` open a build (browser) · `f` its feed (rollup) · `escape` back (feed, and a rollup
+opened from the browser) · `r` refresh · `q` quit.
 
 ## Layout
 
 ```
-delta_tui/data.py   # read-only readers: the rollup, build discovery, the event feed
-delta_tui/app.py    # the Textual app: browser, rollup and feed screens, the refresh model
-tests/              # fixture-backed data tests and headless pilot tests
-scaffold/tui/       # the template a factory build of this project starts from
+delta_tui/__init__.py   # exports the data models and readers
+delta_tui/data.py       # read-only readers: the rollup, build discovery, the event feed
+delta_tui/app.py        # the Textual app: browser, rollup and feed screens, the refresh model
+tests/                  # fixture-backed data tests and headless pilot tests
+.ai/_directives/        # the directive this release was built from
 ```
 
 Run the suite with `.venv/bin/pytest`.
 
 ## How it is built
 
-The factory builds this project from its directive: `.ai/_directives/DeltaTui.contract.md` (the
-source of truth) and `DeltaTui.golden.md` (the milestone structure). The contract's §9 lists every
-item it reads from a factory build.
+The factory builds this project from its directive: the front door
+`.ai/_directives/DeltaTui.md`, the contract `DeltaTui.contract.md` (the source of truth) and
+`DeltaTui.golden.md` (the milestone structure). The contract's §9 lists every item it reads from
+a factory build.

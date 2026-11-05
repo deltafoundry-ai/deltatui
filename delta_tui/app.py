@@ -1,4 +1,4 @@
-"""Textual terminal app: a read-only rollup of a Phoenix Factory build."""
+"""Textual app: a read-only milestone rollup over a Phoenix Factory build."""
 
 from __future__ import annotations
 
@@ -18,18 +18,17 @@ def _restore_cursor(table: DataTable, prev: Coordinate | None) -> None:
     """Re-seat the cursor at `prev`, its row clamped into the table's rows."""
     if prev is None or table.row_count == 0:
         return
-    row = max(0, min(prev.row, table.row_count - 1))
-    table.cursor_coordinate = Coordinate(row, prev.column)
+    table.move_cursor(row=min(prev.row, table.row_count - 1), column=prev.column)
 
 
 class RollupScreen(Screen):
-    """Per-milestone summary rollup table."""
+    """The milestone rollup table."""
 
     BINDINGS = [
         ("r", "refresh", "Refresh"),
-        ("f", "feed", "Feed"),
         ("q", "app.quit", "Quit"),
         ("escape", "back", "Back"),
+        ("f", "feed", "Feed"),
     ]
 
     def __init__(
@@ -42,6 +41,21 @@ class RollupScreen(Screen):
         self.project_dir = project_dir
         self.thread = thread
         self.refresh_interval = refresh_interval
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "back":
+            return any(isinstance(s, SelectionScreen) for s in self.app.screen_stack)
+        return True
+
+    def action_back(self) -> None:
+        self.app.pop_screen()
+
+    def action_feed(self) -> None:
+        self.app.push_screen(
+            FeedScreen(
+                self.project_dir, self.thread, refresh_interval=self.refresh_interval
+            )
+        )
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -64,12 +78,15 @@ class RollupScreen(Screen):
             table.add_row("-", str(exc), "-", "-", "-", "-")
             return
         for rollup in rollups:
-            if rollup.status == "":
+            if rollup.status:
+                status = str(rollup.status)
+                if rollup.duration_s is None:
+                    duration = "-"
+                else:
+                    duration = "{:.1f}s".format(rollup.duration_s)
+            else:
                 status = "(open)"
                 duration = "-"
-            else:
-                status = rollup.status
-                duration = "-" if rollup.duration_s is None else f"{rollup.duration_s:.1f}s"
             table.add_row(
                 str(rollup.index),
                 status,
@@ -82,22 +99,21 @@ class RollupScreen(Screen):
     def action_refresh(self) -> None:
         self._load()
 
-    def action_feed(self) -> None:
-        self.app.push_screen(
-            FeedScreen(self.project_dir, self.thread, refresh_interval=self.refresh_interval)
-        )
 
-    def action_back(self) -> None:
-        self.app.pop_screen()
-
-    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        if action == "back":
-            return any(isinstance(screen, SelectionScreen) for screen in self.app.screen_stack)
-        return True
+def _feed_label(event: FollowEvent) -> str:
+    if event.kind == "milestone_start":
+        return "▶ START"
+    if event.kind == "milestone_end":
+        return f"◼ END ({event.label})"
+    if event.kind == "tool":
+        return f"✗ {event.label}" if event.is_error else f"· {event.label}"
+    if event.kind == "prompt":
+        return f"↓ prompt [Phase {event.phase}]"
+    return event.kind
 
 
 class FeedScreen(Screen):
-    """Append-only chronological feed of lifecycle and hook events."""
+    """The append-only event feed."""
 
     BINDINGS = [
         ("r", "refresh", "Refresh"),
@@ -130,35 +146,24 @@ class FeedScreen(Screen):
         if self.refresh_interval > 0:
             self.set_interval(self.refresh_interval, self._load)
 
-    @staticmethod
-    def _event_text(event: FollowEvent) -> str:
-        if event.kind == "milestone_start":
-            return "▶ START"
-        if event.kind == "milestone_end":
-            return f"◼ END ({event.label})"
-        if event.kind == "tool":
-            return f"✗ {event.label}" if event.is_error else f"· {event.label}"
-        if event.kind == "prompt":
-            return f"↓ prompt [Phase {event.phase}]"
-        return "stop"
-
     def _load(self) -> None:
         table = self.query_one("#feed", DataTable)
-        was_at_bottom = table.is_vertical_scroll_end
+        follow = table.is_vertical_scroll_end
         try:
             events = load_feed(self.project_dir, self.thread)
         except OSError as exc:
             if not self._last_load_failed:
                 table.add_row("-", "-", str(exc))
-                self._last_load_failed = True
+            self._last_load_failed = True
         else:
             self._last_load_failed = False
-            new_events = events[self._seen :]
-            self._seen = len(events)
-            for event in new_events:
+            for event in events[self._seen :]:
                 milestone = "-" if event.milestone is None else f"M{event.milestone}"
-                table.add_row(event.ts.strftime("%H:%M:%S"), milestone, self._event_text(event))
-        if was_at_bottom:
+                table.add_row(
+                    event.ts.strftime("%H:%M:%S"), milestone, _feed_label(event)
+                )
+            self._seen = len(events)
+        if follow:
             table.scroll_end(animate=False)
 
     def action_refresh(self) -> None:
@@ -166,7 +171,7 @@ class FeedScreen(Screen):
 
 
 class SelectionScreen(Screen):
-    """Top-level project browser over a root of build workspaces."""
+    """The project browser: one row per build under a root."""
 
     BINDINGS = [("r", "refresh", "Refresh"), ("q", "app.quit", "Quit")]
 
@@ -197,6 +202,11 @@ class SelectionScreen(Screen):
             infos = list_projects(self.root)
         except OSError:
             table.add_row(f"(cannot list {self.root})", "-", "-")
+            _restore_cursor(table, prev)
+            return
+        if not infos:
+            table.add_row(f"(no projects under {self.root})", "-", "-")
+            _restore_cursor(table, prev)
             return
         for info in infos:
             if info.latest_status:
@@ -207,8 +217,6 @@ class SelectionScreen(Screen):
                 status = "(none)"
             self._projects[info.name] = info
             table.add_row(info.name, str(info.milestones), status, key=info.name)
-        if not infos:
-            table.add_row(f"(no projects under {self.root})", "-", "-")
         _restore_cursor(table, prev)
 
     def action_refresh(self) -> None:
@@ -219,7 +227,9 @@ class SelectionScreen(Screen):
         info = self._projects.get(key) if key is not None else None
         if info is None:
             return
-        self.app.push_screen(RollupScreen(info.path, refresh_interval=self.refresh_interval))
+        self.app.push_screen(
+            RollupScreen(info.path, refresh_interval=self.refresh_interval)
+        )
 
 
 class DeltaTuiApp(App):
@@ -242,22 +252,38 @@ class DeltaTuiApp(App):
     def on_mount(self) -> None:
         if self.project_dir is not None:
             self.push_screen(
-                RollupScreen(self.project_dir, self.thread, refresh_interval=self.refresh_interval)
+                RollupScreen(
+                    self.project_dir,
+                    thread=self.thread,
+                    refresh_interval=self.refresh_interval,
+                )
             )
         else:
-            self.push_screen(SelectionScreen(self.root, refresh_interval=self.refresh_interval))
+            self.push_screen(
+                SelectionScreen(self.root, refresh_interval=self.refresh_interval)
+            )
 
 
 def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="delta-tui", description=__doc__)
-    parser.add_argument("--root", default=".", help="directory of build projects (default: .)")
-    parser.add_argument("--project", default=None, help="open a single project directly")
-    parser.add_argument("--thread", default=None, help="lifecycle thread name")
+    parser = argparse.ArgumentParser(
+        prog="delta-tui", description="Read-only rollup of a Phoenix Factory build."
+    )
+    parser.add_argument(
+        "--project",
+        default=None,
+        help="Open this project directly (default: browse --root)",
+    )
+    parser.add_argument(
+        "--root", default=".", help="Directory of builds to browse (default: .)"
+    )
     parser.add_argument(
         "--refresh-interval",
         type=float,
         default=2.0,
-        help="seconds between automatic reloads; 0 disables (default: 2.0)",
+        help="Seconds between re-reads; 0 disables (default: 2.0)",
+    )
+    parser.add_argument(
+        "--thread", default=None, help="Lifecycle thread name (default: newest)"
     )
     return parser.parse_args(argv)
 

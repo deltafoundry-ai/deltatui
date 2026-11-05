@@ -1,4 +1,4 @@
-"""Read-only data layer over a project's `.claude/` event streams."""
+"""Read-only data layer: parses `.claude/` event streams into rollup models."""
 
 from __future__ import annotations
 
@@ -17,15 +17,6 @@ class MilestoneWindow:
     end: datetime | None
     status: str
     duration_s: float | None
-
-
-@dataclass
-class ProjectInfo:
-    name: str
-    path: Path
-    milestones: int
-    latest_status: str
-    modified: float
 
 
 @dataclass
@@ -48,8 +39,17 @@ class FollowEvent:
     is_error: bool = False
 
 
-def _parse_timestamp(value: object) -> datetime | None:
-    """Permissive ISO 8601: trailing Z is UTC, naive is UTC, failure is None."""
+@dataclass
+class ProjectInfo:
+    name: str
+    path: Path
+    milestones: int
+    latest_status: str
+    modified: float
+
+
+def _parse_ts(value: object) -> datetime | None:
+    """Parse a timestamp permissively; None when absent or unparseable."""
     if not isinstance(value, str):
         return None
     text = value.strip()
@@ -65,91 +65,92 @@ def _parse_timestamp(value: object) -> datetime | None:
 
 
 def read_jsonl(path: Path) -> list[dict]:
-    """Read JSON objects from a JSONL file; missing file is `[]`, other OSError propagates."""
+    """Read JSON-object lines from `path`; [] when it does not exist."""
     records: list[dict] = []
     try:
         handle = open(path, "r", encoding="utf-8", errors="replace")
     except FileNotFoundError:
-        return records
+        return []
     with handle:
         for line in handle:
-            line = line.strip()
-            if not line:
-                continue
             try:
-                obj = json.loads(line)
+                value = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(obj, dict):
-                records.append(obj)
+            if isinstance(value, dict):
+                records.append(value)
     return records
 
 
-def resolve_event_sources(project_dir: Path, thread: str | None = None) -> tuple[Path, Path]:
-    """Return `(lifecycle_path, cli_events_path)` under `project_dir / ".claude"`."""
+def resolve_event_sources(
+    project_dir: Path, thread: str | None = None
+) -> tuple[Path, Path]:
+    """Return (lifecycle_path, cli_events_path) under project_dir/.claude."""
     claude_dir = project_dir / ".claude"
     if not claude_dir.is_dir():
         raise FileNotFoundError(f".claude directory not found: {claude_dir}")
-    cli_events_path = claude_dir / CLI_EVENTS_NAME
+    cli_path = claude_dir / CLI_EVENTS_NAME
     if thread is not None:
-        lifecycle_path = claude_dir / f"{thread}.jsonl"
-        if not lifecycle_path.exists():
-            raise FileNotFoundError(f"Lifecycle file not found: {lifecycle_path}")
-        return lifecycle_path, cli_events_path
+        lifecycle = claude_dir / f"{thread}.jsonl"
+        if not lifecycle.exists():
+            raise FileNotFoundError(f"Lifecycle file not found: {lifecycle}")
+        return lifecycle, cli_path
     candidates = [p for p in claude_dir.glob("*.jsonl") if p.name != CLI_EVENTS_NAME]
     if not candidates:
         raise FileNotFoundError(f"No lifecycle candidate found in {claude_dir}")
-    lifecycle_path = max(candidates, key=lambda p: (p.stat().st_mtime, p.name))
-    return lifecycle_path, cli_events_path
+    newest = max(candidates, key=lambda p: (p.stat().st_mtime, p.name))
+    return newest, cli_path
 
 
 def milestone_windows(lifecycle: list[dict]) -> list[MilestoneWindow]:
-    """Pair lifecycle START/END records into non-overlapping windows."""
+    """Pair MILESTONE_START/END records, in file order, into windows."""
     windows: list[MilestoneWindow] = []
     open_windows: list[MilestoneWindow] = []
     for record in lifecycle:
-        ts = _parse_timestamp(record.get("timestamp"))
+        ts = _parse_ts(record.get("timestamp"))
         index = record.get("milestone_index")
-        if ts is None or isinstance(index, bool) or not isinstance(index, int):
+        if ts is None or index is None:
             continue
-        event_type = record.get("event_type")
-        if event_type == "MILESTONE_START":
+        kind = record.get("event_type")
+        if kind == "MILESTONE_START":
             for window in open_windows:
-                window.end = ts
                 window.status = "interrupted"
                 window.duration_s = None
+                window.end = ts
             open_windows = []
-            window = MilestoneWindow(index=index, start=ts, end=None, status="", duration_s=None)
+            window = MilestoneWindow(
+                index=index, start=ts, end=None, status="", duration_s=None
+            )
             windows.append(window)
             open_windows.append(window)
-        elif event_type == "MILESTONE_END":
-            match = next((w for w in open_windows if w.index == index), None)
-            if match is None:
-                continue
-            open_windows.remove(match)
-            match.end = ts
-            status = record.get("status")
-            match.status = status if isinstance(status, str) else ""
-            duration = record.get("duration_seconds")
-            if isinstance(duration, (int, float)) and not isinstance(duration, bool):
-                match.duration_s = float(duration)
-            else:
-                match.duration_s = None
+        elif kind == "MILESTONE_END":
+            for window in open_windows:
+                if window.index == index:
+                    window.end = ts
+                    window.status = record.get("status")
+                    window.duration_s = record.get("duration_seconds")
+                    open_windows.remove(window)
+                    break
     return sorted(windows, key=lambda w: w.start)
 
 
-def build_rollup(lifecycle: list[dict], cli_events: list[dict]) -> list[MilestoneRollup]:
-    """One rollup row per lifecycle window, counting CLI events inside it."""
-    windows = milestone_windows(lifecycle)
-    timed: list[tuple[datetime, dict]] = []
+def build_rollup(
+    lifecycle: list[dict], cli_events: list[dict]
+) -> list[MilestoneRollup]:
+    """One rollup row per milestone window, with CLI event counts."""
+    events: list[tuple[datetime, dict]] = []
     for event in cli_events:
-        ts = _parse_timestamp(event.get("timestamp"))
-        if ts is not None:
-            timed.append((ts, event))
+        if event.get("foreman_session") is False:
+            continue
+        ts = _parse_ts(event.get("timestamp"))
+        if ts is None:
+            continue
+        events.append((ts, event))
+
     rows: list[MilestoneRollup] = []
-    for window in windows:
+    for window in milestone_windows(lifecycle):
         tool_calls = errors = phases = 0
-        for ts, event in timed:
+        for ts, event in events:
             if ts < window.start or (window.end is not None and ts > window.end):
                 continue
             kind = event.get("type")
@@ -173,36 +174,40 @@ def build_rollup(lifecycle: list[dict], cli_events: list[dict]) -> list[Mileston
 
 
 def load_rollup(project_dir: Path, thread: str | None = None) -> list[MilestoneRollup]:
-    """Single entry point: resolve, read both streams, and build the rollup."""
-    lifecycle_path, cli_events_path = resolve_event_sources(project_dir, thread)
-    lifecycle_records = read_jsonl(lifecycle_path)
-    cli_events_records = read_jsonl(cli_events_path)
-    return build_rollup(lifecycle_records, cli_events_records)
+    """Resolve, read and roll up a project's event streams."""
+    lifecycle_path, cli_path = resolve_event_sources(project_dir, thread)
+    return build_rollup(read_jsonl(lifecycle_path), read_jsonl(cli_path))
 
 
 def attribute_milestone(ts: datetime, windows: list[MilestoneWindow]) -> int | None:
-    """Index of the first window (in the given start order) containing `ts`, else None."""
+    """Index of the first window, in start order, containing `ts`; else None."""
     for window in windows:
         if window.start <= ts and (window.end is None or ts <= window.end):
             return window.index
     return None
 
 
+def _tool_label(record: dict) -> str:
+    name = record.get("tool_name")
+    return name if isinstance(name, str) else ""
+
+
 def build_feed(lifecycle: list[dict], cli_events: list[dict]) -> list[FollowEvent]:
-    """Chronological feed of lifecycle and hook events, hooks attributed to windows."""
+    """Merge lifecycle and CLI records into one chronological feed."""
     windows = milestone_windows(lifecycle)
-    events: list[FollowEvent] = []
+    feed: list[FollowEvent] = []
+
     for record in lifecycle:
-        ts = _parse_timestamp(record.get("timestamp"))
+        ts = _parse_ts(record.get("timestamp"))
         index = record.get("milestone_index")
-        if ts is None or isinstance(index, bool) or not isinstance(index, int):
+        if ts is None or index is None:
             continue
-        event_type = record.get("event_type")
-        if event_type == "MILESTONE_START":
-            events.append(FollowEvent(kind="milestone_start", ts=ts, milestone=index, label=""))
-        elif event_type == "MILESTONE_END":
-            status = record.get("status", "")
-            events.append(
+        kind = record.get("event_type")
+        if kind == "MILESTONE_START":
+            feed.append(FollowEvent(kind="milestone_start", ts=ts, milestone=index))
+        elif kind == "MILESTONE_END":
+            status = record.get("status")
+            feed.append(
                 FollowEvent(
                     kind="milestone_end",
                     ts=ts,
@@ -210,82 +215,110 @@ def build_feed(lifecycle: list[dict], cli_events: list[dict]) -> list[FollowEven
                     label=status if isinstance(status, str) else "",
                 )
             )
+
     timed: list[tuple[datetime, dict]] = []
-    for record in cli_events:
-        ts = _parse_timestamp(record.get("timestamp"))
-        if ts is not None:
-            timed.append((ts, record))
-    timed.sort(key=lambda pair: pair[0])  # prompt ordinals follow time, not file order
+    for event in cli_events:
+        if event.get("foreman_session") is False:
+            continue
+        ts = _parse_ts(event.get("timestamp"))
+        if ts is None:
+            continue
+        timed.append((ts, event))
+    # Prompt ordinals follow time, not file order.
+    timed.sort(key=lambda pair: pair[0])
+
     prompt_counts: dict[int | None, int] = {}
-    for ts, record in timed:
+    for ts, event in timed:
         milestone = attribute_milestone(ts, windows)
-        kind = record.get("type")
-        tool_name = record.get("tool_name", "")
-        label = tool_name if isinstance(tool_name, str) else ""
+        kind = event.get("type")
         if kind == "tool_use":
-            events.append(FollowEvent(kind="tool", ts=ts, milestone=milestone, label=label))
+            feed.append(
+                FollowEvent(
+                    kind="tool", ts=ts, milestone=milestone, label=_tool_label(event)
+                )
+            )
         elif kind == "tool_result":
-            if record.get("is_error"):
-                events.append(
-                    FollowEvent(kind="tool", ts=ts, milestone=milestone, label=label, is_error=True)
+            if event.get("is_error"):
+                feed.append(
+                    FollowEvent(
+                        kind="tool",
+                        ts=ts,
+                        milestone=milestone,
+                        label=_tool_label(event),
+                        is_error=True,
+                    )
                 )
         elif kind == "user_prompt_submit":
-            prompt_counts[milestone] = prompt_counts.get(milestone, 0) + 1
-            events.append(
+            ordinal = prompt_counts.get(milestone, 0) + 1
+            prompt_counts[milestone] = ordinal
+            feed.append(
                 FollowEvent(
-                    kind="prompt",
-                    ts=ts,
-                    milestone=milestone,
-                    phase=min(prompt_counts[milestone], 3),
+                    kind="prompt", ts=ts, milestone=milestone, phase=min(ordinal, 3)
                 )
             )
         elif kind == "stop":
-            events.append(FollowEvent(kind="stop", ts=ts, milestone=milestone))
-    events.sort(key=lambda event: event.ts)
-    return events
+            feed.append(FollowEvent(kind="stop", ts=ts, milestone=milestone))
+
+    feed.sort(key=lambda e: e.ts)
+    return feed
 
 
 def load_feed(project_dir: Path, thread: str | None = None) -> list[FollowEvent]:
-    """Single entry point: resolve, read both streams, and build the feed."""
-    lifecycle_path, cli_events_path = resolve_event_sources(project_dir, thread)
-    lifecycle_records = read_jsonl(lifecycle_path)
-    cli_events_records = read_jsonl(cli_events_path)
-    return build_feed(lifecycle_records, cli_events_records)
+    """Resolve, read and merge a project's event streams into a feed."""
+    lifecycle_path, cli_path = resolve_event_sources(project_dir, thread)
+    return build_feed(read_jsonl(lifecycle_path), read_jsonl(cli_path))
 
 
-def _project_info(path: Path) -> ProjectInfo:
-    """Read one project; any OSError degrades it to zero milestones."""
-    milestones = 0
-    latest_status = ""
-    modified = 0.0
+def _newest_stream_mtime(claude_dir: Path) -> float:
+    """mtime of the newest `*.jsonl` file under `claude_dir`; 0.0 when none."""
+    newest = 0.0
     try:
-        streams = list((path / ".claude").glob("*.jsonl"))
-        if streams:
-            modified = max(p.stat().st_mtime for p in streams)
-        rows = load_rollup(path, thread=None)
-        milestones = len(rows)
-        latest_status = rows[-1].status if rows else ""
+        candidates = list(claude_dir.glob("*.jsonl"))
     except OSError:
-        milestones = 0
-        latest_status = ""
-    return ProjectInfo(
-        name=path.name,
-        path=path,
-        milestones=milestones,
-        latest_status=latest_status,
-        modified=modified,
-    )
+        return 0.0
+    for candidate in candidates:
+        try:
+            if not candidate.is_file():
+                continue
+            mtime = float(candidate.stat().st_mtime)
+        except OSError:
+            continue
+        if mtime > newest:
+            newest = mtime
+    return newest
 
 
 def list_projects(root: Path) -> list[ProjectInfo]:
-    """Discover `root`'s immediate subdirectories holding `.claude/`, newest activity first."""
+    """Discover build workspaces (subdirectories holding `.claude/`) under root.
+
+    Newest-active first, ties by name. Raises the OSError of listing `root`.
+    """
+    children = sorted(root.iterdir(), key=lambda p: p.name)
     projects: list[ProjectInfo] = []
-    for entry in root.iterdir():
+    for child in children:
         try:
-            if not (entry / ".claude").is_dir():
+            if not (child.is_dir() and (child / ".claude").is_dir()):
                 continue
         except OSError:
             continue
-        projects.append(_project_info(entry))
+        milestones = 0
+        latest_status = ""
+        try:
+            rows = load_rollup(child, thread=None)
+            milestones = len(rows)
+            if rows:
+                latest_status = rows[-1].status or ""
+        except OSError:
+            milestones = 0
+            latest_status = ""
+        projects.append(
+            ProjectInfo(
+                name=child.name,
+                path=child,
+                milestones=milestones,
+                latest_status=latest_status,
+                modified=_newest_stream_mtime(child / ".claude"),
+            )
+        )
     projects.sort(key=lambda info: (-info.modified, info.name))
     return projects

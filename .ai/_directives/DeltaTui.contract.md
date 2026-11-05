@@ -101,7 +101,9 @@ are the observable contract the view depends on.
   (or `>= window.start` when the window is open): `tool_calls` (`type ==
   "tool_use"`), `errors` (`type == "tool_result"` with a truthy `is_error`, §9), and
   `phases` (`type == "user_prompt_submit"` count). `status` and `duration_s` come from
-  the window.
+  the window. A CLI event whose `foreman_session` is the JSON value `false` (§9) is not the
+  build's activity and is counted in no row. A missing key, or any other value, is unknown and
+  counted as before, so a build started before the factory wrote the key reads unchanged.
 - `def load_rollup(project_dir: Path, thread: str | None = None) -> list[MilestoneRollup]`
   — the single read-only entry the app calls: resolves the two sources, reads both
   JSONL files, and returns `build_rollup(...)`. This is the "pull the workflow
@@ -269,7 +271,8 @@ class FollowEvent:
   and `label` = its `tool_name` (a **successful** `tool_result` emits NOTHING — its
   `tool_use` already ticked);
   `user_prompt_submit` → `prompt`, whose per-milestone ordinal capped at 3 becomes
-  `phase`; `stop` → `stop`. Sorted by `ts`.
+  `phase`; `stop` → `stop`. Sorted by `ts`. A CLI event `build_rollup` leaves out for its
+  `foreman_session` (§4.1.2) emits no event here and takes no prompt ordinal.
 - `def load_feed(project_dir: Path, thread: str | None = None) -> list[FollowEvent]`
   — the read-only entry: resolve sources, read both JSONL, return `build_feed(...)`.
 
@@ -413,6 +416,11 @@ core Textual. Dev-only deps are `pytest`, `pytest-asyncio`, and `pytest-timeout`
     `"interrupted"`; `build_rollup` counts one tool call in each row; `build_feed` attributes
     the second tool event to `M2`. The window and the rollup count hold the same way when the
     later `START` has the same index (a resumed milestone).
+  - Another session's records (§9 `foreman_session`). REQUIRED, by property, on synthetic records
+    in one window: a `tool_use` marked `foreman_session: true`, and a `tool_use`, an error
+    `tool_result` and a `user_prompt_submit` marked `false`, give that row `tool_calls == 1`,
+    `errors == 0` and `phases == 0`. REQUIRED, by property: the same records with the key
+    removed from every one give `tool_calls == 2`, `errors == 1` and `phases == 1`.
   - `build_rollup` returns one row per window, in order, with the fixture's
     expected values (the committed `sample_run` fixture yields exactly three rows):
 
@@ -495,7 +503,9 @@ core Textual. Dev-only deps are `pytest`, `pytest-asyncio`, and `pytest-timeout`
   unchanged (read-only). REQUIRED, by property: on the interrupted records, the
   `milestone_start` event of `START 2` has `milestone == 2`, and a `tool_use` stamped exactly at
   `START 2`'s instant (added for this test only) is attributed to `M1`, the first window in
-  start order that contains it.
+  start order that contains it. REQUIRED, by property, on the Data layer's `foreman_session`
+  records plus a `stop` marked `false`: the feed's only non-milestone event is the `true`
+  record's `tool`; with the key removed from every record, all five records give their events.
 - **The factory's field names (§9)** — three REQUIRED tests, each specified by the
   PROPERTY it asserts and NOT by a test name (names are the builder's):
   1. a `tool_use` event's feed label is its `tool_name`; a record that names its tool
@@ -540,13 +550,15 @@ fixed by amending this contract, never by editing the built code.
 2. **Real factory builds.** Over every build under the factory's `data/` that has a lifecycle
    stream (§9): `load_rollup` returns one row per `MILESTONE_START` record that has a
    `timestamp` and a `milestone_index`; every feed `tool` event whose record carries a
-   `tool_name` has that name as its label; `build_app(["--root", <data>, "--refresh-interval",
+   `tool_name` has that name as its label; no feed event and no rollup count comes from a hook
+   record whose `foreman_session` is `false`; `build_app(["--root", <data>, "--refresh-interval",
    "0"])` mounts one `#projects` row per subdirectory with a `.claude/` (§4.3), a build with no
    lifecycle stream showing `0` / `(none)`; and every stream file's bytes are unchanged
    afterwards.
 3. **A growing stream.** Copy one real build to a temporary directory and mount its feed. Append
-   events to its streams: one `r` appends exactly the new events, and the feed's view is at its
-   bottom after mount and after the `r`. Then append a lone
+   events to its streams, one of them a hook record marked `foreman_session: false`: one `r`
+   appends exactly the other new events, and the feed's view is at its bottom after mount and
+   after the `r`. Then append a lone
    `MILESTONE_START` to the copy's lifecycle stream: a browser over the temporary directory shows
    that build's status as `(open)`. On the browser over the real root, move the cursor off row 0:
    a `_load` leaves it on the same project, and `enter` then `escape` makes the same browser
@@ -557,15 +569,18 @@ fixed by amending this contract, never by editing the built code.
    - **Trigger:** steps 1–4 pass.
    - **Action:** in a real terminal, run the build's own `delta-tui`
      (`<build>/.venv/bin/delta-tui --root <framework>/data`) while another factory build runs.
-     That build is a to-do subject build (the `TodoCli` directive, built unchanged and never
+     That build is a fresh to-do subject build (the `TodoCli` directive, built unchanged and never
      promoted), started for the step with `delta init todo-<NN>-<N> --source <todo-cli checkout>
-     --template todo`, `delta plan` and `delta run`, unless another factory build is already
-     running. The gate report's step-5 row names the build watched.
+     --template todo`, `delta plan` and `delta run`, at a point where the factory writes
+     `foreman_session` (§9), so that its hook log carries the key. The gate report's step-5 row
+     names the build watched.
    - **Success:** the browser lists the running build first, with status `(open)`; `enter`
      opens its rollup and `f` its feed; the feed opens on its newest row, grows at the bottom as
      the build runs and keeps the newest row in view, and holds still once scrolled up; `escape` goes back
      from the feed to the rollup and from the rollup to the browser; the browser keeps its cursor
-     across refreshes; `q` quits from every screen.
+     across refreshes; `q` quits from every screen; a Claude Code session the Foreman did not
+     start, run with its shell inside the subject build, makes a tool call that adds no row to
+     the feed.
    - **Integration harness:** steps 2 and 3 are its automated half.
 
 ## 8. Structure
@@ -611,8 +626,10 @@ through a request (`REQUEST_tui_<topic>.md` in the factory's `.ai/reports/`).
 
 **Hook log keys read:** `type` (`tool_use`, `tool_result`, `user_prompt_submit` or `stop`),
 `timestamp` (ISO 8601); `tool_name` (str) on `tool_use` and `tool_result`; `is_error` (bool) on
-`tool_result`.
+`tool_result`; `foreman_session` (bool) on every record, `true` for a session the Foreman started
+and `false` for any other (an architect's or a reviewer's shell inside the build).
 
 No other key is read. A camelCase spelling (`toolName`, `isError`) is not one of these keys and
-is not read. An absent `tool_name` reads as `""`, and an absent `is_error` as false; a
-lifecycle record without `timestamp` or `milestone_index` is skipped (§4.1.2).
+is not read. An absent `tool_name` reads as `""`, and an absent `is_error` as false. An absent
+`foreman_session` reads as the build's own: builds started before the factory wrote it have no
+such key. A lifecycle record without `timestamp` or `milestone_index` is skipped (§4.1.2).

@@ -34,13 +34,17 @@ agent does not run it. §9 is the factory interface every reader honours.)
    discarded, a window open at the last record stays open; windows never overlap; an
    unparseable `timestamp` counts as absent;
    `build_rollup` counts tool_calls / errors (a `tool_result` with a truthy `is_error`, never
-   `isError` — the factory's field names, §9) / phases per window; `load_rollup` is the
+   `isError` — the factory's field names, §9) / phases per window, and counts NO CLI event whose
+   `foreman_session` is `false` (another session's; a missing key is NOT `false`: counted as
+   before); `load_rollup` is the
    single "pull the workflow data" entry. The module never writes. Tests are
    fixture-backed (`tests/fixtures/sample_run/`, which comes with the template: read it,
    never write or regenerate it) and assert the fixture files are
    unchanged after `load_rollup` (read-only), the window pairing incl. the open window and an
    interrupted one (synthetic records, both a later START of another index and of the same;
-   in both, each rollup row has `tool_calls == 1`),
+   in both, each rollup row has `tool_calls == 1`), the `foreman_session` records (one window: a
+   `true` `tool_use`, and a `false` `tool_use`, error `tool_result` and prompt → `tool_calls == 1`,
+   `errors == 0`, `phases == 0`; the key removed from all → `2`, `1`, `1`),
    the rollup counts (a record with only `isError: true` is not an error), a `"not-a-time"`
    timestamp (that START gives no window; a CLI event so stamped is counted in no row), an
    END alone giving no window, `START 1`, `START 2`, `END 2`, `END 1` giving 1 interrupted at
@@ -127,7 +131,9 @@ agent does not run it. §9 is the factory interface every reader honours.)
    carrying the record's OWN `milestone_index` (never `attribute_milestone`), `tool_use`→tool labelled with its `tool_name` (never
    `toolName`, §9), error `tool_result`→`is_error` tool labelled with ITS `tool_name`,
    while a SUCCESSFUL `tool_result` emits NOTHING, `user_prompt_submit`→prompt with
-   per-milestone ordinal capped at 3 as `phase`, stop; sorted by `ts`) + `load_feed`.
+   per-milestone ordinal capped at 3 as `phase`, stop; sorted by `ts`; a CLI event whose
+   `foreman_session` is `false` emits NOTHING and takes no ordinal, a missing key is kept) +
+   `load_feed`.
    Extend `delta_tui/app.py` with `FeedScreen(Screen)`: a `#feed` `DataTable` (`cursor_type="none"`;
    columns `Time / M# / Event`), a `self._seen` cursor, `_load` that APPENDS ONLY events past
    `_seen` (never `clear()`s — append-only so scroll survives; per-kind labels; follows its
@@ -146,7 +152,8 @@ agent does not run it. §9 is the factory interface every reader honours.)
    (`sample_run` has neither: a success `tool_result` emits nothing; four prompts in one
    window → `phase` `[1, 2, 3, 3]`; on §7.1's interrupted records the tool event inside
    window 2 is `M2`, `START 2`'s event is `M2`, and a `tool_use` at `START 2`'s instant is `M1`; a `"not-a-time"` CLI event emits
-   nothing); a `tool_use` label is its `tool_name` and a `toolName`-only
+   nothing; M1's `foreman_session` records plus a `false` stop → only the `true` `tool`, and with
+   the key removed from all → all five events); a `tool_use` label is its `tool_name` and a `toolName`-only
    record, `tool_use` or error `tool_result`, gets `""`; the one `sample_run` error event is labelled `Edit`); feed pilot (row per
    event, `r` with no change appends nothing, `f` from
    rollup pushes the feed; error row: no `.claude` → 1 row after mount and after

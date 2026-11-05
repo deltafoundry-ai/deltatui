@@ -15,17 +15,17 @@ from delta_tui.data import (
 )
 
 __all__ = [
-    "MilestoneWindow",
-    "MilestoneRollup",
-    "read_jsonl",
-    "resolve_event_sources",
-    "milestone_windows",
-    "build_rollup",
-    "load_rollup",
-    "ProjectInfo",
-    "list_projects",
     "FollowEvent",
     "attribute_milestone",
     "build_feed",
     "load_feed",
+    "MilestoneRollup",
+    "MilestoneWindow",
+    "ProjectInfo",
+    "build_rollup",
+    "list_projects",
+    "load_rollup",
+    "milestone_windows",
+    "read_jsonl",
+    "resolve_event_sources",
 ]

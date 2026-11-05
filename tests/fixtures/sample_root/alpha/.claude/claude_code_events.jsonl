@@ -1,1 +1,1 @@
-{"type": "tool_use", "tool_name": "Read", "timestamp": "2026-08-01T09:00:05Z"}
+{"type": "tool_use", "tool_name": "Read", "timestamp": "2026-08-01T09:00:05Z", "foreman_session": true}
