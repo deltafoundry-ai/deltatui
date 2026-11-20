@@ -1,7 +1,9 @@
 [project]
 name = "delta-tui"
-version = "0.1.1"
+version = "0.2.0"
 description = "A read-only terminal UI for Phoenix Factory builds."
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.11"
 dependencies = [
     "textual>=0.80",
@@ -18,7 +20,7 @@ dev = [
 delta-tui = "delta_tui.app:main"
 
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]

@@ -59,10 +59,16 @@ class MilestoneRollup:
     tool_calls: int
     errors: int
     phases: int
+    phase1_s: float | None
+    phase2_s: float | None
+    test_s: float | None
+    other_tool_s: float | None
+    model_s: float | None
 ```
 
-`MilestoneRollup` is the row shape the app renders; its six fields (in this order)
-are the observable contract the view depends on.
+`MilestoneRollup` is the row shape the app renders; its eleven fields (in this order)
+are the observable contract the view depends on. `phases` is the data layer's and is not
+rendered.
 
 `@produces: DeltaTui/data.models`
 
@@ -75,7 +81,7 @@ are the observable contract the view depends on.
   fails to parse as JSON, or parses to anything but an object, is skipped, not raised. This is the sole file-open in the module,
   and it opens read-only.
 - `def resolve_event_sources(project_dir: Path, thread: str | None = None) -> tuple[Path, Path]`
-  — returns `(lifecycle_path, cli_events_path)` under `project_dir / ".claude"`.
+  — returns `(lifecycle_path, cli_events_path)`, in that order, under `project_dir / ".claude"`.
   `cli_events_path` is `claude_code_events.jsonl`. `lifecycle_path` is
   `<thread>.jsonl` when `thread` is given, else the **most-recently-modified**
   entry matching `*.jsonl` that is not `claude_code_events.jsonl` (a directory so named is a
@@ -95,22 +101,55 @@ are the observable contract the view depends on.
   `status=""`, `duration_s=None`). So windows never overlap: an interrupted window's end is the
   next window's start. Records with no `timestamp` or no `milestone_index` are skipped. The
   returned list is sorted by `start`.
+- `def prompt_phase(event: dict) -> int | None` — the Foreman phase a hook record names: `N`
+  when its `prompt` (§9) is a `str` that does not begin `NOTICE_PREFIX = "<task-notification>"`
+  and contains `This invocation is Phase <N>`, `<N>` one or more decimal digits
+  (`PHASE_SENTENCE = re.compile(r"This invocation is Phase (\d+)")`), else `None`. A
+  background-task notice is never a phase, even when its text quotes the sentence. A prompt
+  typed into a session, or a record with no `prompt`, names no phase either.
 - `def build_rollup(lifecycle: list[dict], cli_events: list[dict]) -> list[MilestoneRollup]`
   — one `MilestoneRollup` per window (in window order). For each window it counts,
   over the CLI events whose `timestamp` falls within `[window.start, window.end]`
   (or `>= window.start` when the window is open): `tool_calls` (`type ==
   "tool_use"`), `errors` (`type == "tool_result"` with a truthy `is_error`, §9), and
-  `phases` (`type == "user_prompt_submit"` count). `status` and `duration_s` come from
+  `phases` (the number of distinct `prompt_phase` values among the window's
+  `type == "user_prompt_submit"` records: a prompt whose `prompt_phase` is `None` counts toward
+  none, and a phase prompted twice, as when the Foreman retries it in a new session, counts
+  once). `status` and `duration_s` come from
   the window. A CLI event whose `foreman_session` is the JSON value `false` (§9) is not the
   build's activity and is counted in no row. A missing key, or any other value, is unknown and
   counted as before, so a build started before the factory wrote the key reads unchanged.
+- **The phase times.** `build_rollup` also fills each row's last five fields from the same
+  events of its window (a `foreman_session` `false` record excluded, as above). All are
+  wall-clock seconds between record timestamps, computed as `timedelta`s and converted with
+  `total_seconds()` last, so the parts add up exactly.
+  - A **phase session** is a `session_id` (a `str`, §9) whose earliest `user_prompt_submit` in
+    the window with a `prompt_phase` names its phase. Its **span** runs from that prompt's
+    timestamp to the timestamp of the session's latest record in the window, of any `type`: a
+    finished phase ends at its last `stop`, a background-task notice's turn after a `stop`
+    extends it, and a phase still running ends at its latest record. A phase prompt with no
+    `session_id` opens no span.
+  - `phase1_s` / `phase2_s` — the length of the union of the spans of that phase's sessions (a
+    retried phase has several), or `None` when no session names that phase.
+  - Phase 1's split covers the `tool_use` records of Phase-1 sessions. A call's interval runs
+    from its `tool_use`'s timestamp to that of the earliest `tool_result` in the window with
+    the same `tool_use_id`, or to its session's span end when there is none (a call still
+    running, or cut off), and is clipped to its session's span. A **test run** is a call whose
+    `tool_name` is `"Bash"` and whose `tool_input` (an object) holds a `command` string that
+    `TEST_COMMAND = re.compile(r"\bpytest\b")` matches. Intervals are merged, never summed:
+    `test_s` is the length of the union of the test runs' intervals, `other_tool_s` the length
+    of the union of all the intervals minus `test_s`, and `model_s` is `phase1_s` minus the
+    length of the union of all the intervals. The three add up to `phase1_s`.
+  - The split (all three) is `None` when `phase1_s` is `None`, or when any `tool_use` of a
+    Phase-1 session lacks a `str` `tool_use_id`. Calls are never paired by order.
 - `def load_rollup(project_dir: Path, thread: str | None = None) -> list[MilestoneRollup]`
   — the single read-only entry the app calls: resolves the two sources, reads both
   JSONL files, and returns `build_rollup(...)`. This is the "pull the workflow
   data" operation the manual refresh invokes.
 
 Timestamps are parsed permissively: a trailing `Z` is treated as `+00:00`, and a
-naive datetime is assumed UTC. A `timestamp` that does not parse counts as absent: the record
+naive datetime is assumed UTC. An explicit offset is kept, so a timestamp is the instant it
+names (`12:00:30+02:00` is `10:00:30Z`). A `timestamp` that does not parse counts as absent: the record
 is skipped, and a CLI event with one falls in no window.
 
 `@produces: DeltaTui/data.readers`
@@ -129,18 +168,20 @@ add the other two.
 - `compose()` yields a `Header`, a `DataTable` (`id="rollup"`, **`cursor_type="none"`**),
   and a `Footer`. The rollup is a read-only summary with no per-row action, so it MUST
   NOT show a select-cursor (§4.7 cursor-affordance criterion).
-- `on_mount()` adds the columns `M#`, `Status`, `Duration`, `Tools`, `Errors`,
-  `Phases` to the table, then calls `_load`.
+- `on_mount()` adds the columns `M#`, `Status`, `Duration`, `Tools`, `Errors`, `P1`, `P2`,
+  `Test`, `Other`, `Model` to the table, then calls `_load`.
 - `def _load(self)` — clears the table, calls
   `load_rollup(project_dir, thread)`, adds one row per `MilestoneRollup` (a plain redraw;
   no cursor to preserve). An open window (empty `status`) renders
   its status cell as `(open)` and its `duration_s` as `-`; any other window whose
-  `duration_s` is `None` renders `-` too, and a set `duration_s` renders as `"{:.1f}s"`. If
+  `duration_s` is `None` renders `-` too, and a set `duration_s` renders as `"{:.1f}s"`. The
+  last five cells render `phase1_s`, `phase2_s`, `test_s`, `other_tool_s` and `model_s`, an
+  open window's included: `None` as `-`, a value as `"{:.0f}s"`. If
   `load_rollup` raises `OSError` (`FileNotFoundError` included), the table shows a single
   explanatory row and returns without crashing the app. That row
-  has this **exact** six-cell layout: `M# = "-"`, `Status = str(exc)` (the
-  exception message), and each of the remaining four cells (`Duration`, `Tools`,
-  `Errors`, `Phases`) `= "-"` — i.e. `table.add_row("-", str(exc), "-", "-", "-", "-")`.
+  has this **exact** ten-cell layout: `M# = "-"`, `Status = str(exc)` (the
+  exception message), and each of the remaining eight cells `= "-"` — i.e.
+  `table.add_row("-", str(exc), "-", "-", "-", "-", "-", "-", "-", "-")`.
   The exception message occupies the `Status` column; no other column carries it.
 - `def action_refresh(self)` — re-reads by calling `_load` again. The manual `r`
   keypress is always a force-refresh; §4.7 (M4) adds an optional bounded interval
@@ -270,9 +311,14 @@ class FollowEvent:
   `tool_name`, §9); `tool_result` with a truthy `is_error` → `tool` with `is_error=True`
   and `label` = its `tool_name` (a **successful** `tool_result` emits NOTHING — its
   `tool_use` already ticked);
-  `user_prompt_submit` → `prompt`, whose per-milestone ordinal capped at 3 becomes
-  `phase`; `stop` → `stop`. Sorted by `ts`. A CLI event `build_rollup` leaves out for its
-  `foreman_session` (§4.1.2) emits no event here and takes no prompt ordinal.
+  `user_prompt_submit` → `prompt` with `phase = prompt_phase(record)` (§4.1.2) when that is
+  not `None`; a `user_prompt_submit` whose `prompt_phase` is `None` emits NOTHING. `stop` →
+  `stop` for the phase's end: each phase prompt with a `session_id` (§9) gets ONE `stop`, the
+  first `stop` of that same `session_id` after it, and every other `stop` with a `session_id`
+  emits NOTHING (the end of a background-task notice's turn, or a stop in a session with no
+  phase prompt). A `stop` with no `session_id` emits `stop`. CLI records are taken in `ts` order,
+  file order among equal `ts`. Sorted by `ts`. A CLI event `build_rollup` leaves out for its
+  `foreman_session` (§4.1.2) emits no event here.
 - `def load_feed(project_dir: Path, thread: str | None = None) -> list[FollowEvent]`
   — the read-only entry: resolve sources, read both JSONL, return `build_feed(...)`.
 
@@ -293,8 +339,10 @@ class FollowEvent:
   events past `self._seen`** (incremental — it does NOT `clear()` the table),
   advancing `self._seen` to the new length. Each appended row renders `ts` as
   `HH:MM:SS`, the milestone (`M{n}` or `-`), and a per-kind label (`▶ START` /
-  `◼ END (<status>)` / `· <tool>` / `✗ <tool>` when `is_error` / `↓ prompt
-  [Phase n]` / `stop`). An `OSError` (`FileNotFoundError` included) appends one explanatory row,
+  `◼ END (<status>)` / `· <tool>` / `✗ <tool>` when `is_error` / `↓ Phase n · <name>`
+  / `stop`), where `<name>` is `PHASE_NAMES[n]`, a module constant
+  `PHASE_NAMES = {1: "Implement", 2: "Retrospective"}`; a prompt whose `n` it does not name
+  reads `↓ Phase n`. An `OSError` (`FileNotFoundError` included) appends one explanatory row,
   `("-", "-", str(exc))`, and appends nothing more.
   That row is appended ONCE per run of failing loads: while loads keep failing, no further
   row is appended; a successful load ends the run (it appends the events past `_seen`), and
@@ -406,6 +454,8 @@ core Textual. Dev-only deps are `pytest`, `pytest-asyncio`, and `pytest-timeout`
 
 - `pytest` completes with 0 failures and no timeouts, collecting a **non-zero**
   number of tests (a zero-collection run is a FAIL).
+- A test reads nothing outside `tests/`, `delta_tui/` and its own `tmp_path`: no test reads
+  `scaffold/` or any other path of the repository.
 - **Data layer** (against the committed fixture
   `tests/fixtures/sample_run/`, a project dir with a `.claude/` holding a
   lifecycle JSONL and `claude_code_events.jsonl`, both in the factory's field names, §9):
@@ -413,25 +463,67 @@ core Textual. Dev-only deps are `pytest`, `pytest-asyncio`, and `pytest-timeout`
     (`end is None`) for the last start, with no matching end. REQUIRED, by property, on
     synthetic records: `START 1`, `START 2`, a `tool_use` between them and one inside window 2,
     `END 2` (no `END 1`) give window 1 ending at `START 2`'s timestamp with status
-    `"interrupted"`; `build_rollup` counts one tool call in each row; `build_feed` attributes
+    `"interrupted"`; `build_rollup` counts one tool call in each row (`tool_calls` `[1, 1]`); `build_feed` attributes
     the second tool event to `M2`. The window and the rollup count hold the same way when the
     later `START` has the same index (a resumed milestone).
   - Another session's records (§9 `foreman_session`). REQUIRED, by property, on synthetic records
     in one window: a `tool_use` marked `foreman_session: true`, and a `tool_use`, an error
-    `tool_result` and a `user_prompt_submit` marked `false`, give that row `tool_calls == 1`,
-    `errors == 0` and `phases == 0`. REQUIRED, by property: the same records with the key
-    removed from every one give `tool_calls == 2`, `errors == 1` and `phases == 1`.
+    `tool_result` and a Phase-1 prompt (a `user_prompt_submit` whose `prompt` names Phase 1, in
+    session `x`) marked `false`, give that row `tool_calls == 1`,
+    `errors == 0`, `phases == 0` and `phase1_s` `None`. REQUIRED, by property: the same records
+    with the key removed from every one give `tool_calls == 2`, `errors == 1`, `phases == 1` and
+    `phase1_s == 0.0`.
+  - **The window's edges and what it counts (§4.1.2)** — REQUIRED, by property, each on its own
+    records, in one window from a `START` at `2026-01-01T10:00:00Z` to its `END` at
+    `2026-01-01T10:01:00Z`: (1) a `tool_use` stamped exactly at the `START` and one exactly at the
+    `END` give `tool_calls == 2`; (2) a Phase-1 prompt, a `stop` and a `tool_result` with
+    `is_error` false inside the window give `phases == 1`, `tool_calls == 0` and `errors == 0`;
+    (3) a `tool_use` stamped `2026-01-01T12:00:30+02:00` gives `tool_calls == 1`, and one
+    stamped `2026-01-01T10:00:30+02:00` gives `tool_calls == 0`.
+  - **The phases (§4.1.2)** — REQUIRED, by property: `prompt_phase` gives `1`, `2` and `3` for
+    prompts holding `This invocation is Phase 1`, `2` and `3`, and `None` for a prompt beginning
+    `<task-notification>`, for a typed prompt, and for a record with no `prompt`. REQUIRED, by
+    property: a prompt beginning `<task-notification>` that also holds
+    `This invocation is Phase 2` gives `None`. REQUIRED, by
+    property, in one window: a Phase-1 prompt (session `a`), a notice (`a`), a Phase-1 prompt in
+    session `b` (a retry), a Phase-2 prompt (`c`) and a prompt with no `prompt` key give
+    `phases == 2`.
   - `build_rollup` returns one row per window, in order, with the fixture's
     expected values (the committed `sample_run` fixture yields exactly three rows):
 
-    | index | status     | duration_s | tool_calls | errors | phases |
-    |-------|------------|------------|------------|--------|--------|
-    | 1     | `complete` | 42.5       | 2          | 1      | 1      |
-    | 2     | `complete` | 63.0       | 1          | 0      | 1      |
-    | 3     | `""` (open)| `None`     | 1          | 0      | 0      |
+    | index | status     | duration_s | tool_calls | errors | phases | phase1_s | phase2_s | test_s, other_tool_s, model_s |
+    |-------|------------|------------|------------|--------|--------|----------|----------|-------------------------------|
+    | 1     | `complete` | 42.5       | 2          | 1      | 1      | 0.0      | `None`   | 0.0, 0.0, 0.0                 |
+    | 2     | `complete` | 63.0       | 1          | 0      | 1      | 0.0      | `None`   | 0.0, 0.0, 0.0                 |
+    | 3     | `""` (open)| `None`     | 1          | 0      | 0      | `None`   | `None`   | `None`, `None`, `None`        |
+  - **The phase times (§4.1.2)** — REQUIRED, by property, each in one window (times in seconds
+    from its `START`; `a`, `b`, `c` are sessions; `x→y` is a `tool_use` at `x` and its
+    `tool_result`, same `tool_use_id`, at `y`):
+    (1) Phase 1 in `a` at 10, `stop` 70, a notice in `a` at 80, `stop` 90; Phase 1 in `b` (a
+    retry) at 120, `stop` 150; Phase 2 in `c` at 180, `stop` 225 give `phase1_s == 110.0` and
+    `phase2_s == 45.0`; without `c`'s records, `phase2_s` is `None`.
+    (2) Phase 1 in `a` at 0; Bash `.venv/bin/pytest -q` 10→40; a `Read` 20→25; Bash
+    `git status` 50→60; two `Read`s 70→80 and 75→85; `stop` 120; Phase 2 in `c` at 130, Bash
+    `python -m pytest tests` 140→170, `stop` 180 give `phase1_s == 120.0`, `test_s == 30.0`,
+    `other_tool_s == 25.0`, `model_s == 65.0` and `phase2_s == 50.0`.
+    (3) Phase 1 at 0, a Bash pytest `tool_use` with no `tool_use_id` at 10 and its result at
+    40, `stop` 60 give `phase1_s == 60.0` and the three parts `None`.
+    (4) An open window: Phase 1 at 0, Bash `uv run pytest` at 30 with no result, a `Read`
+    40→45 give `phase1_s == 45.0`, `test_s == 15.0`, `other_tool_s == 0.0` and
+    `model_s == 30.0`.
+    (5) A 10 s call in Phase 1 is test time for Bash `.venv/bin/pytest -q tests/test_data.py`
+    and Bash `python -m pytest`, and other tool time for Bash `ls .pytest_cache`, Bash
+    `git diff` and a `Read` whose `tool_input` `command` is `pytest`.
+    (6) A typed prompt in `a` at 0, Phase 1 in `a` at 15 and a `stop` at 70 give
+    `phase1_s == 55.0`: a session's earliest prompt WITH a `prompt_phase` names its phase,
+    whatever prompt came before it.
   - `resolve_event_sources` raises `FileNotFoundError` when `.claude` is absent
     (point it at a `tmp_path`), and picks the newest lifecycle file when `thread`
-    is `None`.
+    is `None`. REQUIRED, by property: the tuple's first element is the lifecycle stream and its
+    second is `.claude/claude_code_events.jsonl`, with and without a `thread`. With no `thread`
+    it is the newest lifecycle stream, though the hook log is newer still. In a `.claude/`
+    holding two lifecycle streams, with `thread` naming the one that `os.utime` made older, it
+    is the named stream.
   - `read_jsonl` returns `[]` for a missing path, skips an unparseable line, and raises
     `OSError` when the path is a directory. REQUIRED, by property: a file holding bytes that
     are not UTF-8 does not raise; a line that is not JSON once decoded is skipped, and a
@@ -445,7 +537,8 @@ core Textual. Dev-only deps are `pytest`, `pytest-asyncio`, and `pytest-timeout`
     counted in no rollup row and gives no feed event.
   - **The three `FileNotFoundError` messages (§4.1.2)** — REQUIRED, by property: each of the
     three conditions raises with its exact message, the `<…>` filled with the path; a `.claude`
-    that is a regular file raises the first message, with and without a `thread`.
+    that is a regular file raises the first message, with no `thread` and with one (e.g.
+    `thread="t"`), never `Lifecycle file not found`.
   - **Read-only:** capture the fixture files' bytes (or mtimes) before and after
     `load_rollup`; assert they are unchanged.
 - **App** (headless, via Textual's `async with app.run_test() as pilot`):
@@ -459,9 +552,12 @@ core Textual. Dev-only deps are `pytest`, `pytest-asyncio`, and `pytest-timeout`
     `App`). Assert on **every** screen (rollup, browser, feed) that `q` reaches
     `App.action_quit` (e.g. spy it and `await pilot.press("q")`).
   - Pointing the app at a `tmp_path` with no `.claude` yields the single
-    explanatory row instead of a crash.
+    explanatory row instead of a crash. REQUIRED, by property: when the stream then appears and
+    `r` is pressed, the rows are its windows and the explanatory row is gone.
   - REQUIRED, by property: on the interrupted records above, the interrupted window's `#rollup`
     row shows `Status` `interrupted` and `Duration` `-`.
+  - REQUIRED, by property: an open window with Phase 1 at 0 s, a Bash pytest call from 10 s to
+    40.6 s and a `stop` at 100 s renders `P1` … `Model` as `100s`, `-`, `31s`, `0s`, `69s`.
 - **Project discovery (§4.3)** — against the committed multi-project fixture
   `tests/fixtures/sample_root/` (two project subdirs, each with a `.claude/`):
   `list_projects(sample_root)` returns exactly those two (a sibling subdir WITHOUT a
@@ -475,6 +571,8 @@ core Textual. Dev-only deps are `pytest`, `pytest-asyncio`, and `pytest-timeout`
   `list_projects` returns `alpha` and `beta` and does not raise.
   REQUIRED, by property: projects created in the order `zeta`, `beta`,
   `alpha`, `gamma`, whose streams share one mtime, list as `alpha`, `beta`, `gamma`, `zeta`.
+  REQUIRED, by property: a project whose `.claude/` holds three `*.jsonl` files has `modified`
+  equal to the newest one's mtime, with each of the three in turn made newest by `os.utime`.
   REQUIRED, by property: a project whose `.claude/` holds no
   `*.jsonl` has `modified == 0.0` and `milestones == 0`, and sorts after a project that has a
   stream. REQUIRED, by property: in a root holding a copy of `sample_root` plus a project whose
@@ -482,6 +580,9 @@ core Textual. Dev-only deps are `pytest`, `pytest-asyncio`, and `pytest-timeout`
   `gamma-thread.jsonl`), `list_projects` returns all three projects, that one with
   `milestones == 0` and `latest_status == ""`; the browser shows it as `0` / `(none)` beside
   `alpha` and `beta`; and its rollup and its feed each show one explanatory row, not a crash.
+  REQUIRED, by property: `latest_status` is the last window's: a project whose stream holds
+  `START 1` then `START 2` (window 1 interrupted, window 2 open) has `latest_status == ""`, and
+  `"complete"` once an `END 2` is appended.
 - **Selection screen (§4.4)** — headless pilot: mounting `build_app(["--root",
   "<sample_root>", "--refresh-interval", "0"])` shows one `#projects` row per project;
   an empty `tmp_path` root shows the single row whose first cell equals
@@ -490,21 +591,33 @@ core Textual. Dev-only deps are `pytest`, `pytest-asyncio`, and `pytest-timeout`
   pushes a `RollupScreen` (assert `isinstance(app.screen, RollupScreen)` after
   `pilot.press("enter")`). REQUIRED, by property: on an empty root, `enter` on the
   `(no projects…)` row leaves a `SelectionScreen` as the active screen. REQUIRED, by property:
-  `enter` on a project and then `escape` makes the same `SelectionScreen` active again, with its
+  `enter` on a project that is not on the first row and then `escape` makes the same
+  `SelectionScreen` active again, with its
   cursor on that project; in project mode (`--project`), `escape` leaves the `RollupScreen`
   active, and its `check_action("back", ())` is `False`. REQUIRED, by property: the status
   cell reads `(open)` for `sample_root`'s `beta` (one window, still open), `(none)` for a
-  project whose `.claude/` holds no stream, and `complete` for `alpha`.
+  project whose `.claude/` holds no stream, and `complete` for `alpha`. REQUIRED, by property:
+  `SelectionScreen(root)` and `RollupScreen(project_dir)`, built without `refresh_interval`,
+  each hold `refresh_interval == 2.0`.
 - **Feed data (§4.5)** — `build_feed` on `sample_run` returns events in `ts` order, and its
-  error `tool_result` contributes a `tool` event with `is_error=True`. Two properties need
-  synthetic record lists, because `sample_run` has no successful `tool_result` and one prompt per
-  window: a successful `tool_result` contributes NO event; and four `user_prompt_submit`
-  records in one window map to `phase` values `[1, 2, 3, 3]`. `load_feed` leaves the fixture
-  unchanged (read-only). REQUIRED, by property: on the interrupted records, the
+  error `tool_result` contributes a `tool` event with `is_error=True`. `load_feed` leaves the
+  fixture unchanged (read-only). The rest needs synthetic records, because `sample_run` has no
+  successful `tool_result` and one prompt per window: a successful `tool_result` contributes NO
+  event. REQUIRED, by property, on one window's records in this order: a Phase-1 prompt (session
+  `a`), a `tool_use` (`a`), a `stop` (`a`), a notice (`a`), a `tool_use` (`a`), a `stop` (`a`), a
+  Phase-2 prompt (`b`) and a `stop` (`b`): the feed's non-milestone events are `prompt`
+  (phase 1), `tool`, `stop`, `tool`, `prompt` (phase 2), `stop`. REQUIRED, by property: a
+  `user_prompt_submit` with no `prompt`, and one with a typed prompt, emit nothing, and a `stop`
+  with no `session_id` after them emits `stop`. REQUIRED, by property: a Phase-1 prompt
+  (session `a`), a notice (`a`) and a `stop` (`a`) give `prompt`, `stop`; a `stop` (`x`), a typed
+  prompt (`x`) and a `stop` (`x`) add nothing. On the Data layer's phases window (the retry's
+  records), the feed's `phase` values are `[1, 1, 2]`. REQUIRED, by property: on the interrupted
+  records, the
   `milestone_start` event of `START 2` has `milestone == 2`, and a `tool_use` stamped exactly at
   `START 2`'s instant (added for this test only) is attributed to `M1`, the first window in
   start order that contains it. REQUIRED, by property, on the Data layer's `foreman_session`
-  records plus a `stop` marked `false`: the feed's only non-milestone event is the `true`
+  records plus a `stop` with no `session_id` marked `false` (a `stop` in a session would emit
+  nothing either way): the feed's only non-milestone event is the `true`
   record's `tool`; with the key removed from every record, all five records give their events.
 - **The factory's field names (§9)** — three REQUIRED tests, each specified by the
   PROPERTY it asserts and NOT by a test name (names are the builder's):
@@ -518,6 +631,12 @@ core Textual. Dev-only deps are `pytest`, `pytest-asyncio`, and `pytest-timeout`
 - **Feed screen (§4.6)** — headless pilot: mounting the feed shows one `#feed` row
   per event; pressing `r` with no new events appends nothing (row_count unchanged —
   incremental, no duplication); `f` from a `RollupScreen` pushes a `FeedScreen`.
+  REQUIRED, by property: prompts naming Phases 1, 2 and 3 render `↓ Phase 1 · Implement`,
+  `↓ Phase 2 · Retrospective` and `↓ Phase 3`.
+  REQUIRED, by property: a stream that shrinks removes no row: after the hook log is emptied and
+  `r` is pressed, the row count is unchanged.
+  REQUIRED, by property (§8): `delta_tui.__all__` names no screen class (`RollupScreen`,
+  `SelectionScreen`, `FeedScreen`).
   REQUIRED, by property (§4.6), on a feed with more rows than fit in the pilot's screen (read the
   scroll position after `await pilot.pause()`, since `scroll_end` lands after a refresh): after
   mount, `scroll_y == max_scroll_y > 0`; after events are appended and `r` is pressed, it is at the
@@ -551,8 +670,11 @@ fixed by amending this contract, never by editing the built code.
    stream (§9): `load_rollup` returns one row per `MILESTONE_START` record that has a
    `timestamp` and a `milestone_index`; every feed `tool` event whose record carries a
    `tool_name` has that name as its label; no feed event and no rollup count comes from a hook
-   record whose `foreman_session` is `false`; `build_app(["--root", <data>, "--refresh-interval",
-   "0"])` mounts one `#projects` row per subdirectory with a `.claude/` (§4.3), a build with no
+   record whose `foreman_session` is `false`; no feed event comes from a `user_prompt_submit`
+   whose `prompt_phase` is `None`, and the feed holds no more `stop` events than `prompt` events;
+   every rollup row's phase times are `None` or `>= 0`, and where the split is set its three
+   parts add up to `phase1_s`;
+   `build_app(["--root", <data>, "--refresh-interval", "0"])` mounts one `#projects` row per subdirectory with a `.claude/` (§4.3), a build with no
    lifecycle stream showing `0` / `(none)`; and every stream file's bytes are unchanged
    afterwards.
 3. **A growing stream.** Copy one real build to a temporary directory and mount its feed. Append
@@ -575,8 +697,11 @@ fixed by amending this contract, never by editing the built code.
      `foreman_session` (§9), so that its hook log carries the key. The gate report's step-5 row
      names the build watched.
    - **Success:** the browser lists the running build first, with status `(open)`; `enter`
-     opens its rollup and `f` its feed; the feed opens on its newest row, grows at the bottom as
-     the build runs and keeps the newest row in view, and holds still once scrolled up; `escape` goes back
+     opens its rollup, which shows each milestone's `P1`, `P2`, `Test`, `Other` and `Model` in
+     whole seconds, the open milestone's growing as the build runs; `f` opens its feed; the feed opens on its newest row, shows each milestone's
+     `↓ Phase 1 · Implement` and `↓ Phase 2 · Retrospective` with one `stop` after each and no row
+     for a background-task notice, grows at the bottom as the build runs and keeps the newest row
+     in view, and holds still once scrolled up; `escape` goes back
      from the feed to the rollup and from the rollup to the browser; the browser keeps its cursor
      across refreshes; `q` quits from every screen; a Claude Code session the Foreman did not
      start, run with its shell inside the subject build, makes a tool call that adds no row to
@@ -586,7 +711,7 @@ fixed by amending this contract, never by editing the built code.
 ## 8. Structure
 
 ```
-delta_tui/__init__.py         # exports the data models + readers
+delta_tui/__init__.py         # exports the data models + readers (below)
 delta_tui/data.py             # §4.1 rollup + §4.3 discovery + §4.5 feed (read-only)
 delta_tui/app.py              # §4.2 Rollup / §4.4 Selection / §4.6 Feed screens
                               #   + §4.7 auto-refresh + DeltaTuiApp / entry
@@ -595,6 +720,12 @@ tests/test_app.py             # §4.2/§4.4/§4.6/§4.7 coverage (headless run_t
 pyproject.toml                # dep: textual; dev: pytest, pytest-asyncio, pytest-timeout
 pytest.ini                    # pythonpath = . ; testpaths = tests ; asyncio_mode = auto ; --timeout=10
 ```
+
+`delta_tui.__all__` names exactly the data layer's models and readers, and no screen class:
+`MilestoneWindow`, `MilestoneRollup`, `read_jsonl`, `resolve_event_sources`,
+`milestone_windows`, `prompt_phase`, `build_rollup`, `load_rollup` (§4.1); `ProjectInfo`,
+`list_projects` (§4.3); `FollowEvent`, `attribute_milestone`, `build_feed`, `load_feed`
+(§4.5).
 
 The fixtures come with the template (§3), in the factory's format (§9):
 
@@ -618,7 +749,7 @@ through a request (`REQUEST_tui_<topic>.md` in the factory's `.ai/reports/`).
 |---|---|---|
 | a build root | a directory whose immediate subdirectories are builds (`<framework>/data/`) | the factory's `init` |
 | the lifecycle stream | `<build>/.claude/<thread>.jsonl`, one flat JSON object per line | the Foreman |
-| the hook log | `<build>/.claude/claude_code_events.jsonl`, one flat JSON object per line | the event hook the factory's `init` installs in every build |
+| the hook log | `<build>/.claude/claude_code_events.jsonl`, one JSON object per line | the event hook the factory's `init` installs in every build |
 
 **Lifecycle stream keys read:** `event_type` (`MILESTONE_START` or `MILESTONE_END`),
 `milestone_index` (int), `timestamp` (ISO 8601); on `MILESTONE_END` also `status` (str) and
@@ -627,9 +758,20 @@ through a request (`REQUEST_tui_<topic>.md` in the factory's `.ai/reports/`).
 **Hook log keys read:** `type` (`tool_use`, `tool_result`, `user_prompt_submit` or `stop`),
 `timestamp` (ISO 8601); `tool_name` (str) on `tool_use` and `tool_result`; `is_error` (bool) on
 `tool_result`; `foreman_session` (bool) on every record, `true` for a session the Foreman started
-and `false` for any other (an architect's or a reviewer's shell inside the build).
+and `false` for any other (an architect's or a reviewer's shell inside the build); `session_id`
+(str) on every record, the Claude Code session the record came from; `tool_use_id` (str) on
+`tool_use` and `tool_result`, the call's id, which pairs a result with its call; `tool_input`
+(object) on `tool_use`, of which only `command` (str) is read, and only on a `Bash` call; `prompt`
+(str) on `user_prompt_submit`, the prompt's text, read only for the sentence
+`This invocation is Phase <N>` that the Foreman writes into each phase's prompt (§4.1.2
+`prompt_phase`). A background-task notice reaches its session as a prompt whose text begins
+`<task-notification>`, and is never a phase.
 
 No other key is read. A camelCase spelling (`toolName`, `isError`) is not one of these keys and
 is not read. An absent `tool_name` reads as `""`, and an absent `is_error` as false. An absent
 `foreman_session` reads as the build's own: builds started before the factory wrote it have no
-such key. A lifecycle record without `timestamp` or `milestone_index` is skipped (§4.1.2).
+such key. An absent `prompt`, or one without the sentence, names no phase; an absent `session_id`
+pairs no `stop` with a prompt and opens no phase span. An absent `tool_use_id` on a Phase-1
+session's `tool_use` leaves that milestone's Phase-1 split unknown; an absent or non-object
+`tool_input`, or an absent `command`, is not a test run (§4.1.2). A lifecycle record without `timestamp` or `milestone_index` is
+skipped (§4.1.2).

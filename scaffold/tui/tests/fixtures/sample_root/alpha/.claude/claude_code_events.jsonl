@@ -1,0 +1,1 @@
+{"type": "tool_use", "tool_name": "Read", "timestamp": "2026-08-01T09:00:05Z", "foreman_session": true, "session_id": "alpha-phase1", "tool_use_id": "toolu_alpha_read", "tool_input": {"file_path": "README.md"}}

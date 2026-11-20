@@ -1,0 +1,13 @@
+# The host environment `delta init` creates, and what running it leaves
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+.delta/
+
+# `delta init` seeds the framework's secrets here: never committed
+.env
+
+# The Foreman's run logs and Claude Code's hook output
+/.claude/

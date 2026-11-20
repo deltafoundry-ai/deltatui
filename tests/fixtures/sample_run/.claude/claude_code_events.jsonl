@@ -1,7 +1,7 @@
-{"type": "tool_use", "tool_name": "Read", "timestamp": "2026-08-29T10:00:05Z", "foreman_session": true}
-{"type": "tool_use", "tool_name": "Edit", "timestamp": "2026-08-29T10:00:10Z", "foreman_session": true}
-{"type": "tool_result", "tool_name": "Edit", "is_error": true, "timestamp": "2026-08-29T10:00:12Z", "foreman_session": true}
-{"type": "user_prompt_submit", "timestamp": "2026-08-29T10:00:20Z", "foreman_session": true}
-{"type": "tool_use", "tool_name": "Bash", "timestamp": "2026-08-29T10:01:30Z", "foreman_session": true}
-{"type": "user_prompt_submit", "timestamp": "2026-08-29T10:01:35Z", "foreman_session": true}
-{"type": "tool_use", "tool_name": "Write", "timestamp": "2026-08-29T10:03:10Z", "foreman_session": true}
+{"type": "tool_use", "tool_name": "Read", "timestamp": "2026-08-29T10:00:05Z", "foreman_session": true, "session_id": "m1-phase1", "tool_use_id": "toolu_m1_read", "tool_input": {"file_path": "README.md"}}
+{"type": "tool_use", "tool_name": "Edit", "timestamp": "2026-08-29T10:00:10Z", "foreman_session": true, "session_id": "m1-phase1", "tool_use_id": "toolu_m1_edit", "tool_input": {"file_path": "delta_tui/data.py"}}
+{"type": "tool_result", "tool_name": "Edit", "is_error": true, "timestamp": "2026-08-29T10:00:12Z", "foreman_session": true, "session_id": "m1-phase1", "tool_use_id": "toolu_m1_edit"}
+{"type": "user_prompt_submit", "timestamp": "2026-08-29T10:00:20Z", "foreman_session": true, "session_id": "m1-phase1", "prompt": "# Directive Content\n\nImplement all technical tasks for Milestone 1.\n\n# Supplementary Context\n\nThis invocation is Phase 1 (Implement) of the Two-Phase Milestone Execution Protocol described in your coding-agent persona.\n"}
+{"type": "tool_use", "tool_name": "Bash", "timestamp": "2026-08-29T10:01:30Z", "foreman_session": true, "session_id": "m2-phase1", "tool_use_id": "toolu_m2_bash", "tool_input": {"command": ".venv/bin/pytest -q"}}
+{"type": "user_prompt_submit", "timestamp": "2026-08-29T10:01:35Z", "foreman_session": true, "session_id": "m2-phase1", "prompt": "# Directive Content\n\nImplement all technical tasks for Milestone 2.\n\n# Supplementary Context\n\nThis invocation is Phase 1 (Implement) of the Two-Phase Milestone Execution Protocol described in your coding-agent persona.\n"}
+{"type": "tool_use", "tool_name": "Write", "timestamp": "2026-08-29T10:03:10Z", "foreman_session": true, "session_id": "m3-phase1", "tool_use_id": "toolu_m3_write", "tool_input": {"file_path": "delta_tui/app.py"}}
