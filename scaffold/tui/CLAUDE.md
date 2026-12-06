@@ -3,8 +3,8 @@
 This file is read by **every** Claude Code session started in this directory. It gives shared
 facts only and assigns **no role**.
 
-This is a build of `delta-tui`, a read-only terminal UI over Phoenix Factory builds, made by the
-factory from the TUI's directive. It runs host-direct: there is no container.
+This is a build of `deltatui`, a read-only terminal UI over Directive Loop builds, made by the
+framework from the TUI's directive. It runs host-direct: there is no container.
 
 - The package is `delta_tui/`; its suite is `tests/`. The fixtures under `tests/fixtures/` come
   with the template: read them, never write or regenerate them.

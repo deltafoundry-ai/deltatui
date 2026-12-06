@@ -1,3 +1,5 @@
+"""deltatui — a read-only terminal UI over Directive Loop builds."""
+
 from delta_tui.data import (
     FollowEvent,
     MilestoneRollup,

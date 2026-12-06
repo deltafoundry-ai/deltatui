@@ -1,7 +1,7 @@
 [project]
-name = "delta-tui"
+name = "deltatui"
 version = "0.1.0"
-description = "delta-tui — a read-only terminal UI over Phoenix Factory builds ({{PROJECT_NAME}})."
+description = "deltatui — a read-only terminal UI over Directive Loop builds ({{PROJECT_NAME}})."
 requires-python = ">=3.11"
 dependencies = [
     "textual>=0.80",
@@ -15,7 +15,7 @@ dev = [
 ]
 
 [project.scripts]
-delta-tui = "delta_tui.app:main"
+deltatui = "delta_tui.app:main"
 
 [build-system]
 requires = ["setuptools>=61"]

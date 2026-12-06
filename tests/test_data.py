@@ -1,8 +1,7 @@
-"""Tests for the read-only data layer (delta_tui/data.py)."""
+"""Tests for the read-only data layer (delta_tui.data)."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import shutil
@@ -12,16 +11,12 @@ from pathlib import Path
 import pytest
 
 import delta_tui
+from delta_tui import data
 from delta_tui.data import (
+    STALE_AFTER_S,
     MilestoneRollup,
-    FollowEvent,
     MilestoneWindow,
-    ProjectInfo,
-    attribute_milestone,
-    build_feed,
     build_rollup,
-    list_projects,
-    load_feed,
     load_rollup,
     milestone_windows,
     prompt_phase,
@@ -30,980 +25,861 @@ from delta_tui.data import (
 )
 
 FIXTURE = Path(__file__).parent / "fixtures" / "sample_run"
-BASE = "2026-01-01T10:00:00Z"
-PHASE1 = "Do it.\n\nThis invocation is Phase 1 (Implement) of the protocol."
-PHASE2 = "Do it.\n\nThis invocation is Phase 2 (Finalize) of the protocol."
+T0 = datetime(2026, 1, 1, 10, 0, 0, tzinfo=timezone.utc)
+P1 = "Intro.\n\nThis invocation is Phase 1 (Implement) of the protocol."
+P2 = "Intro.\n\nThis invocation is Phase 2 (Finalize) of the protocol."
+P3 = "This invocation is Phase 3 (Extra)."
 
 
-def ts(seconds: float) -> str:
-    """ISO timestamp `seconds` after 10:00:00Z (all within one hour)."""
-    total = int(seconds)
-    return f"2026-01-01T10:{total // 60:02d}:{total % 60:02d}Z"
+def ts(sec: float) -> str:
+    return (T0 + timedelta(seconds=sec)).isoformat().replace("+00:00", "Z")
 
 
-def start(index: int, stamp: str = BASE) -> dict:
-    return {"event_type": "MILESTONE_START", "milestone_index": index, "timestamp": stamp}
+def at(sec: float) -> datetime:
+    return T0 + timedelta(seconds=sec)
 
 
-def end(index: int, stamp: str, status: str = "complete", duration: float = 1.0) -> dict:
-    return {
+def start(idx: int, sec: float) -> dict:
+    return {"event_type": "MILESTONE_START", "milestone_index": idx, "timestamp": ts(sec)}
+
+
+def end(idx: int, sec: float, dur=None, status="complete") -> dict:
+    rec = {
         "event_type": "MILESTONE_END",
-        "milestone_index": index,
+        "milestone_index": idx,
         "status": status,
-        "duration_seconds": duration,
-        "timestamp": stamp,
+        "timestamp": ts(sec),
     }
+    if dur is not None:
+        rec["duration_seconds"] = dur
+    return rec
 
 
-def tool_use(t, session="s", use_id="u", name="Read", tool_input=None, **extra) -> dict:
-    rec = {
-        "type": "tool_use",
-        "tool_name": name,
-        "timestamp": ts(t) if not isinstance(t, str) else t,
-        "session_id": session,
-        "tool_input": tool_input if tool_input is not None else {},
-    }
-    if use_id is not None:
-        rec["tool_use_id"] = use_id
+def tool_use(sec, sid="a", tid="t1", name="Read", cmd=None, **extra) -> dict:
+    rec = {"type": "tool_use", "tool_name": name, "timestamp": ts(sec), "session_id": sid}
+    if tid is not None:
+        rec["tool_use_id"] = tid
+    if cmd is not None:
+        rec["tool_input"] = {"command": cmd}
     rec.update(extra)
     return rec
 
 
-def tool_result(t, session="s", use_id="u", **extra) -> dict:
-    rec = {
-        "type": "tool_result",
-        "timestamp": ts(t) if not isinstance(t, str) else t,
-        "session_id": session,
-        "tool_use_id": use_id,
-    }
+def result(sec, sid="a", tid="t1", **extra) -> dict:
+    rec = {"type": "tool_result", "timestamp": ts(sec), "session_id": sid, "tool_use_id": tid}
     rec.update(extra)
     return rec
 
 
-def prompt(t, session, text, **extra) -> dict:
-    rec = {
-        "type": "user_prompt_submit",
-        "timestamp": ts(t) if not isinstance(t, str) else t,
-        "session_id": session,
-        "prompt": text,
-    }
+def prompt(sec, sid="a", text=P1, **extra) -> dict:
+    rec = {"type": "user_prompt_submit", "timestamp": ts(sec), "prompt": text}
+    if sid is not None:
+        rec["session_id"] = sid
     rec.update(extra)
     return rec
 
 
-def stop(t, session, **extra) -> dict:
-    rec = {"type": "stop", "timestamp": ts(t), "session_id": session}
-    rec.update(extra)
-    return rec
+def stop(sec, sid="a") -> dict:
+    return {"type": "stop", "timestamp": ts(sec), "session_id": sid}
 
 
-def one_window(events: list[dict]) -> MilestoneRollup:
-    rows = build_rollup([start(1), end(1, ts(600))], events)
+def write_lines(path: Path, lines: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+
+def open_row(cli, now=None, lifecycle=None):
+    rows = build_rollup(lifecycle or [start(1, 0)], cli, now)
     assert len(rows) == 1
     return rows[0]
 
 
-def write_jsonl(path: Path, records: list[dict]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+def closed_row(cli, dur=1000.0, endsec=1000):
+    rows = build_rollup([start(1, 0), end(1, endsec, dur)], cli)
+    assert len(rows) == 1
+    return rows[0]
 
 
-# --------------------------------------------------------------------------
-# Dataclasses and exports
-# --------------------------------------------------------------------------
+# ---------------------------------------------------------------- exports
 
 
-def test_dataclass_fields_in_order():
+def test_exports_and_dataclass_fields():
+    for name in (
+        "MilestoneWindow", "MilestoneRollup", "read_jsonl", "resolve_event_sources",
+        "milestone_windows", "prompt_phase", "build_rollup", "load_rollup",
+    ):
+        assert name in delta_tui.__all__
+        assert hasattr(delta_tui, name)
     assert list(MilestoneWindow.__dataclass_fields__) == [
         "index", "start", "end", "status", "duration_s",
     ]
     assert list(MilestoneRollup.__dataclass_fields__) == [
-        "index", "status", "duration_s", "tool_calls", "errors", "phases",
-        "phase1_s", "phase2_s", "test_s", "other_tool_s", "model_s",
+        "index", "status", "duration_s", "tool_calls", "errors", "phases", "phase1_s",
+        "phase2_s", "p1_llm_s", "p1_test_s", "p2_llm_s", "p2_test_s", "other_s", "activity",
     ]
+    assert data.STALE_AFTER_S == 600.0
+    assert data.NOTICE_PREFIX == "<task-notification>"
+    with pytest.raises(Exception):
+        MilestoneWindow(1, T0, None, "", None).index = 2  # frozen
 
 
-def test_all_exports():
-    expected = {
-        "MilestoneWindow", "MilestoneRollup", "read_jsonl", "resolve_event_sources",
-        "milestone_windows", "prompt_phase", "build_rollup", "load_rollup",
-        "ProjectInfo", "list_projects",
-    }
-    assert expected <= set(delta_tui.__all__)
-    for name in expected:
-        assert getattr(delta_tui, name) is getattr(delta_tui.data, name)
-    for screen in ("RollupScreen", "SelectionScreen", "FeedScreen"):
-        assert screen not in delta_tui.__all__
+# ---------------------------------------------------------------- windows
 
 
-# --------------------------------------------------------------------------
-# Read-only + fixture baseline
-# --------------------------------------------------------------------------
+def test_53_pairing_open_and_interrupted():
+    lifecycle = [start(1, 0), start(2, 30), end(2, 90, 60)]
+    wins = milestone_windows(lifecycle)
+    assert [w.index for w in wins] == [1, 2]
+    assert wins[0].status == "interrupted" and wins[0].end == at(30)
+    assert wins[0].duration_s is None
+    assert wins[1].status == "complete" and wins[1].duration_s == 60.0
+    cli = [tool_use(10, tid="x"), tool_use(40, tid="y")]
+    rows = build_rollup(lifecycle, cli)
+    assert [r.tool_calls for r in rows] == [1, 1]
 
 
-def _snapshot(root: Path) -> dict[str, tuple[bytes, int, int]]:
-    snap = {}
-    for path in sorted(root.rglob("*")):
-        if path.is_file():
-            st = path.stat()
-            snap[str(path)] = (
-                hashlib.sha256(path.read_bytes()).digest(), st.st_size, st.st_mtime_ns,
-            )
-    return snap
+def test_53_resumed_same_index():
+    lifecycle = [start(1, 0), start(1, 30), end(1, 90, 60)]
+    rows = build_rollup(lifecycle, [tool_use(10, tid="x"), tool_use(40, tid="y")])
+    assert [r.tool_calls for r in rows] == [1, 1]
+    assert [r.status for r in rows] == ["interrupted", "complete"]
 
 
-def test_load_rollup_is_read_only():
-    before = _snapshot(FIXTURE)
-    assert before
-    load_rollup(FIXTURE)
-    load_rollup(FIXTURE, "sample-thread")
-    assert _snapshot(FIXTURE) == before
+def test_53_open_window_last():
+    wins = milestone_windows([start(1, 0), end(1, 10, 10), start(2, 20)])
+    assert wins[1].end is None and wins[1].status == "" and wins[1].duration_s is None
 
 
-def test_sample_run_baseline():
-    rows = load_rollup(FIXTURE)
-    assert rows == [
-        MilestoneRollup(1, "complete", 42.5, 2, 1, 1, 0.0, None, 0.0, 0.0, 0.0),
-        MilestoneRollup(2, "complete", 63.0, 1, 0, 1, 0.0, None, 0.0, 0.0, 0.0),
-        MilestoneRollup(3, "", None, 1, 0, 0, None, None, None, None, None),
-    ]
+def test_53_sorted_by_start_not_file_order():
+    wins = milestone_windows([start(2, 60), end(2, 70, 10), start(1, 0), end(1, 10, 10)])
+    assert [w.index for w in wins] == [1, 2]
 
 
-# --------------------------------------------------------------------------
-# Windows
-# --------------------------------------------------------------------------
+def test_60_orphan_end_and_late_end():
+    assert milestone_windows([end(1, 10, 5)]) == []
+    wins = milestone_windows([start(1, 0), start(2, 30), end(2, 60, 30.0), end(1, 70, 70.0)])
+    assert len(wins) == 2
+    assert wins[0].status == "interrupted" and wins[0].end == at(30)
+    assert wins[0].duration_s is None
+    assert wins[1].status == "complete" and wins[1].duration_s == 30.0
 
 
-def test_interrupted_window():
-    lifecycle = [start(1, ts(0)), start(2, ts(60)), end(2, ts(120), duration=60.0)]
-    events = [tool_use(30, use_id="a"), tool_use(90, use_id="b")]
-    windows = milestone_windows(lifecycle)
-    assert windows[0].end == datetime(2026, 1, 1, 10, 1, tzinfo=timezone.utc)
-    assert windows[0].status == "interrupted"
-    assert windows[0].duration_s is None
-    assert windows[1].status == "complete"
-    assert windows[1].duration_s == 60.0
-    assert [r.tool_calls for r in build_rollup(lifecycle, events)] == [1, 1]
-
-
-def test_resumed_milestone_interrupted():
-    lifecycle = [start(1, ts(0)), start(1, ts(60)), end(1, ts(120))]
-    events = [tool_use(30, use_id="a"), tool_use(90, use_id="b")]
-    windows = milestone_windows(lifecycle)
-    assert [w.index for w in windows] == [1, 1]
-    assert windows[0].status == "interrupted" and windows[0].duration_s is None
-    assert windows[0].end == windows[1].start
-    assert windows[1].status == "complete"
-    assert [r.tool_calls for r in build_rollup(lifecycle, events)] == [1, 1]
-
-
-def test_orphan_end_gives_no_window():
-    assert milestone_windows([end(1, ts(10))]) == []
-    assert build_rollup([end(1, ts(10))], [tool_use(5)]) == []
-
-
-def test_late_end_discarded():
-    lifecycle = [start(1, ts(0)), start(2, ts(10)), end(2, ts(20)), end(1, ts(30))]
-    windows = milestone_windows(lifecycle)
-    assert len(windows) == 2
-    assert (windows[0].index, windows[0].status, windows[0].duration_s) == (1, "interrupted", None)
-    assert windows[0].end == windows[1].start
-    assert (windows[1].index, windows[1].status) == (2, "complete")
-
-
-def test_open_window_stays_open():
-    (window,) = milestone_windows([start(1, ts(0))])
-    assert (window.end, window.status, window.duration_s) == (None, "", None)
-
-
-def test_windows_sorted_by_start():
-    lifecycle = [start(2, ts(60)), end(2, ts(70)), start(1, ts(0)), end(1, ts(10))]
-    # file order creates START 2 first, then START 1 interrupts nothing open
-    assert [w.start for w in milestone_windows(lifecycle)] == sorted(
-        w.start for w in milestone_windows(lifecycle)
-    )
-    assert [w.index for w in milestone_windows(lifecycle)] == [1, 2]
-
-
-def test_missing_fields_skipped():
-    lifecycle = [
-        {"event_type": "MILESTONE_START", "timestamp": ts(0)},
-        {"event_type": "MILESTONE_START", "milestone_index": 1},
-    ]
-    assert milestone_windows(lifecycle) == []
-
-
-def test_unparseable_timestamp():
-    lifecycle = [start(1, "not-a-time"), start(2, ts(0)), end(2, ts(60))]
-    windows = milestone_windows(lifecycle)
-    assert [w.index for w in windows] == [2]
-    events = [tool_use("not-a-time", use_id="x"), tool_use(10, use_id="y")]
-    assert [r.tool_calls for r in build_rollup(lifecycle, events)] == [1]
-    # an END with an unparseable timestamp leaves its window open
-    (w,) = milestone_windows([start(1, ts(0)), end(1, "garbage")])
-    assert w.end is None
-
-
-def test_naive_timestamp_is_utc():
-    (w,) = milestone_windows([start(1, "2026-01-01T10:00:00")])
-    assert w.start == datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc)
-
-
-# --------------------------------------------------------------------------
-# foreman_session
-# --------------------------------------------------------------------------
-
-
-def _foreman_events(**kw) -> list[dict]:
-    return [
-        tool_use(10, session="y", use_id="t1", foreman_session=True),
-        tool_use(11, session="y", use_id="t2", foreman_session=False),
-        tool_result(12, session="y", use_id="t2", is_error=True, foreman_session=False),
-        prompt(13, "x", PHASE1, foreman_session=False),
-    ]
-
-
-def test_foreman_session_false_filtered():
-    row = one_window(_foreman_events())
-    assert (row.tool_calls, row.errors, row.phases) == (1, 0, 0)
-    assert row.phase1_s is None
-
-
-def test_foreman_session_key_missing_counted():
-    events = _foreman_events()
-    for e in events:
-        e.pop("foreman_session")
-    row = one_window(events)
-    assert (row.tool_calls, row.errors, row.phases) == (2, 1, 1)
-    assert row.phase1_s == 0.0
-
-
-def test_foreman_session_non_false_values_counted():
-    events = [
-        tool_use(10, use_id="a", foreman_session=None),
-        tool_use(11, use_id="b", foreman_session=0),
-        tool_use(12, use_id="c", foreman_session="false"),
-    ]
-    assert one_window(events).tool_calls == 3
-
-
-# --------------------------------------------------------------------------
-# Window edges and counts
-# --------------------------------------------------------------------------
-
-
-def edge_rollup(events: list[dict]) -> MilestoneRollup:
+def test_61_unparseable_timestamp():
+    bad = {"event_type": "MILESTONE_START", "milestone_index": 1, "timestamp": "not-a-time"}
+    assert milestone_windows([bad]) == []
+    missing = {"event_type": "MILESTONE_START", "milestone_index": 1}
+    assert milestone_windows([missing]) == []
+    noindex = {"event_type": "MILESTONE_START", "timestamp": ts(0)}
+    assert milestone_windows([noindex]) == []
     rows = build_rollup(
-        [start(1, "2026-01-01T10:00:00Z"), end(1, "2026-01-01T10:01:00Z")], events
+        [start(1, 0), end(1, 60, 60)],
+        [{"type": "tool_use", "timestamp": "not-a-time", "tool_use_id": "q"}],
     )
-    return rows[0]
+    assert rows[0].tool_calls == 0
 
 
-def test_edges_inclusive():
-    row = edge_rollup([
-        tool_use("2026-01-01T10:00:00Z", use_id="a"),
-        tool_use("2026-01-01T10:01:00Z", use_id="b"),
-        tool_use("2026-01-01T10:01:01Z", use_id="c"),
-        tool_use("2026-01-01T09:59:59Z", use_id="d"),
-    ])
-    assert row.tool_calls == 2
+def test_timestamp_forms():
+    naive = {"event_type": "MILESTONE_START", "milestone_index": 1, "timestamp": "2026-01-01T10:00:00"}
+    off = {"event_type": "MILESTONE_START", "milestone_index": 2, "timestamp": "2026-01-01T12:00:00+02:00"}
+    wins = milestone_windows([naive, off])
+    assert wins[0].start == T0 and wins[0].start.tzinfo is not None
+    assert wins[1].start == T0  # same instant; offset preserved
+    assert wins[1].start.utcoffset() == timedelta(hours=2)
 
 
-def test_prompt_stop_result_counts():
-    row = edge_rollup([
-        prompt(10, "a", PHASE1),
-        stop(20, "a"),
-        tool_result(15, session="a", use_id="z", is_error=False),
-    ])
-    assert (row.phases, row.tool_calls, row.errors) == (1, 0, 0)
+@pytest.mark.parametrize(
+    "value,expected",
+    [("12.5", None), (True, None), (None, None), ([1], None), (7, 7.0), (2.5, 2.5)],
+)
+def test_64_duration_coercion(value, expected):
+    rec = end(1, 10, status="failed")
+    rec["duration_seconds"] = value
+    wins = milestone_windows([start(1, 0), rec])
+    assert wins[0].duration_s == expected
+    assert wins[0].status == "failed"
+    if expected is not None:
+        assert isinstance(wins[0].duration_s, float)
 
 
-def test_camel_case_is_error_ignored():
-    row = edge_rollup([tool_result(10, isError=True)])
-    assert row.errors == 0
-    assert edge_rollup([tool_result(10, is_error=True)]).errors == 1
+# ---------------------------------------------------------------- prompt_phase
 
 
-def test_timezone_offsets():
-    inside = edge_rollup([tool_use("2026-01-01T12:00:30+02:00")])
-    outside = edge_rollup([tool_use("2026-01-01T10:00:30+02:00")])
-    assert inside.tool_calls == 1
-    assert outside.tool_calls == 0
-
-
-# --------------------------------------------------------------------------
-# prompt_phase
-# --------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("n", [1, 2, 3])
-def test_prompt_phase_numbers(n):
-    assert prompt_phase({"prompt": f"x\nThis invocation is Phase {n} (Foo)"}) == n
-
-
-def test_prompt_phase_none_cases():
-    assert prompt_phase({"prompt": "<task-notification> This invocation is Phase 2"}) is None
-    assert prompt_phase({"prompt": "please fix the bug"}) is None
+def test_56_prompt_phase():
+    assert [prompt_phase({"prompt": f"This invocation is Phase {n} (x)"}) for n in (1, 2, 3)] == [1, 2, 3]
+    assert prompt_phase({"prompt": "<task-notification>x"}) is None
+    assert prompt_phase({"prompt": "<task-notification>This invocation is Phase 2"}) is None
+    assert prompt_phase({"prompt": "Phase 2 next"}) is None
     assert prompt_phase({}) is None
     assert prompt_phase({"prompt": 5}) is None
-    assert prompt_phase({"prompt": None}) is None
-    assert prompt_phase({"prompt": ["This invocation is Phase 1"]}) is None
 
 
-def test_distinct_phase_count():
-    row = one_window([
-        prompt(10, "a", PHASE1),
-        prompt(20, "a", "<task-notification> This invocation is Phase 2"),
-        prompt(30, "b", PHASE1),
-        prompt(40, "c", PHASE2),
+def test_56_phases_distinct():
+    cli = [
+        prompt(10, "a"),
+        prompt(20, "a", "<task-notification>This invocation is Phase 2"),
+        prompt(30, "b"),
+        prompt(40, "c", P2),
         {"type": "user_prompt_submit", "timestamp": ts(50), "session_id": "d"},
-    ])
-    assert row.phases == 2
-
-
-# --------------------------------------------------------------------------
-# Phase times
-# --------------------------------------------------------------------------
-
-
-def test_phase_case1_notice_and_retry():
-    events = [
-        prompt(10, "a", PHASE1),
-        stop(70, "a"),
-        prompt(80, "a", "<task-notification> This invocation is Phase 2"),
-        stop(90, "a"),
-        prompt(120, "b", PHASE1),
-        stop(150, "b"),
-        prompt(180, "c", PHASE2),
-        stop(225, "c"),
     ]
-    row = one_window(events)
-    assert row.phase1_s == 110.0
-    assert row.phase2_s == 45.0
-    without_c = one_window([e for e in events if e["session_id"] != "c"])
-    assert without_c.phase1_s == 110.0
-    assert without_c.phase2_s is None
+    assert closed_row(cli).phases == 2
 
 
-def test_phase_case2_merged_split():
-    events = [
-        prompt(0, "a", PHASE1),
-        tool_use(10, "a", "t1", "Bash", {"command": ".venv/bin/pytest -q"}),
-        tool_result(40, "a", "t1"),
-        tool_use(20, "a", "t2", "Read"),
-        tool_result(25, "a", "t2"),
-        tool_use(50, "a", "t3", "Bash", {"command": "git status"}),
-        tool_result(60, "a", "t3"),
-        tool_use(70, "a", "t4", "Read"),
-        tool_result(80, "a", "t4"),
-        tool_use(75, "a", "t5", "Read"),
-        tool_result(85, "a", "t5"),
-        stop(120, "a"),
-        prompt(130, "c", PHASE2),
-        tool_use(140, "c", "t6", "Bash", {"command": "python -m pytest tests"}),
-        tool_result(170, "c", "t6"),
-        stop(180, "c"),
+# ---------------------------------------------------------------- counts
+
+
+def test_54_foreman_session_false_filtered():
+    cli = [
+        tool_use(1, "x", "u1", foreman_session=True),
+        tool_use(2, "x", "u2", foreman_session=False),
+        result(3, "x", "u2", is_error=True, foreman_session=False),
+        prompt(4, "x", foreman_session=False),
     ]
-    row = one_window(events)
-    assert row.phase1_s == 120.0
-    assert row.test_s == 30.0
-    assert row.other_tool_s == 25.0
-    assert row.model_s == 65.0
-    assert row.phase2_s == 50.0
-    assert row.test_s + row.other_tool_s + row.model_s == row.phase1_s
+    row = closed_row(cli)
+    assert (row.tool_calls, row.errors, row.phases, row.phase1_s) == (1, 0, 0, None)
+    for rec in cli:
+        del rec["foreman_session"]
+    row = closed_row(cli)
+    assert (row.tool_calls, row.errors, row.phases, row.phase1_s) == (2, 2, 1, 0.0)
 
 
-def test_phase_case3_missing_tool_use_id():
-    row = one_window([
-        prompt(0, "a", PHASE1),
-        tool_use(10, "a", None, "Bash", {"command": "pytest"}),
-        tool_result(40, "a", "whatever"),
-        stop(60, "a"),
-    ])
-    assert row.phase1_s == 60.0
-    assert (row.test_s, row.other_tool_s, row.model_s) == (None, None, None)
+def test_54_other_foreman_values_kept():
+    cli = [
+        tool_use(1, tid="n", foreman_session=None),
+        tool_use(2, tid="z", foreman_session=0),
+        tool_use(3, tid="s", foreman_session="false"),
+    ]
+    assert closed_row(cli).tool_calls == 3
 
 
-def test_phase_case3_non_string_tool_use_id():
-    row = one_window([
-        prompt(0, "a", PHASE1),
-        tool_use(10, "a", 7, "Read"),
-        stop(60, "a"),
-    ])
-    assert row.phase1_s == 60.0
-    assert row.model_s is None
+def test_55_edges():
+    life = [start(1, 0), end(1, 60, 60)]
+    row = build_rollup(life, [tool_use(0, tid="a"), tool_use(60, tid="b")])[0]
+    assert row.tool_calls == 2
+    row = build_rollup(
+        life, [prompt(10), stop(20), result(30, tid="r", is_error=False)]
+    )[0]
+    assert (row.phases, row.tool_calls, row.errors) == (1, 0, 0)
+    inside = tool_use(0, tid="a", timestamp="2026-01-01T12:00:30+02:00")
+    outside = tool_use(0, tid="b", timestamp="2026-01-01T10:00:30+02:00")
+    assert build_rollup(life, [inside])[0].tool_calls == 1
+    assert build_rollup(life, [outside])[0].tool_calls == 0
 
 
-def test_phase_case4_unfinished_call():
-    row = one_window([
-        prompt(0, "a", PHASE1),
-        tool_use(30, "a", "t1", "Bash", {"command": "uv run pytest"}),
-        tool_use(40, "a", "t2", "Read"),
-        tool_result(45, "a", "t2"),
-    ])
-    assert row.phase1_s == 45.0
-    assert row.test_s == 15.0
-    assert row.other_tool_s == 0.0
-    assert row.model_s == 30.0
+def test_is_error_only_not_iserror():
+    row = closed_row([result(5, tid="e", isError=True)])
+    assert row.errors == 0
+    assert closed_row([result(5, tid="e", is_error=True)]).errors == 1
 
 
-def _split_for(name: str, tool_input) -> MilestoneRollup:
-    return one_window([
-        prompt(0, "a", PHASE1),
-        tool_use(10, "a", "t1", name, tool_input),
-        tool_result(20, "a", "t1"),
-        stop(30, "a"),
-    ])
+# ---------------------------------------------------------------- fixture
 
 
-@pytest.mark.parametrize(
-    "command", [".venv/bin/pytest -q tests/test_data.py", "python -m pytest"]
-)
-def test_phase_case5_test_runs(command):
-    row = _split_for("Bash", {"command": command})
-    assert (row.test_s, row.other_tool_s, row.model_s) == (10.0, 0.0, 20.0)
+def test_57_fixture_rollup():
+    rows = load_rollup(FIXTURE)
+    assert len(rows) == 3
+    exp = [
+        (1, "complete", 42.5, 2, 2, 1, 0.0, None, 0.0, 0.0, None, None, 42.5, ""),
+        (2, "complete", 63.0, 1, 1, 1, 0.0, None, 0.0, 0.0, None, None, 63.0, ""),
+        (3, "", None, 1, 0, 0, None, None, None, None, None, None, None, ""),
+    ]
+    got = [tuple(getattr(r, f) for f in MilestoneRollup.__dataclass_fields__) for r in rows]
+    assert got == exp
 
 
-@pytest.mark.parametrize(
-    "name,tool_input",
-    [
-        ("Bash", {"command": "ls .pytest_cache"}),
-        ("Bash", {"command": "git diff"}),
-        ("Read", {"command": "pytest"}),
-        ("Bash", "null-sentinel"),
-        ("Bash", "ls"),
-        ("Bash", {"command": 5}),
-        ("Bash", {}),
-    ],
-)
-def test_phase_case5_other_tool(name, tool_input):
-    if tool_input == "null-sentinel":
-        # tool_input explicitly null: build the record by hand
-        events = [
-            prompt(0, "a", PHASE1),
-            {**tool_use(10, "a", "t1", name), "tool_input": None},
-            tool_result(20, "a", "t1"),
-            stop(30, "a"),
-        ]
-        row = one_window(events)
-    else:
-        row = _split_for(name, tool_input)
-    assert (row.test_s, row.other_tool_s, row.model_s) == (0.0, 10.0, 20.0)
+def test_63_fixture_read_only():
+    files = sorted(p for p in FIXTURE.rglob("*") if p.is_file())
+    before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in files}
+    listing = sorted(FIXTURE.rglob("*"))
+    load_rollup(FIXTURE)
+    load_rollup(FIXTURE, thread="sample-thread", now=at(0))
+    assert sorted(FIXTURE.rglob("*")) == listing
+    assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in files} == before
 
 
-def test_phase_case5_absent_tool_input():
-    rec = tool_use(10, "a", "t1", "Bash")
-    del rec["tool_input"]
-    row = one_window([
-        prompt(0, "a", PHASE1), rec, tool_result(20, "a", "t1"), stop(30, "a"),
-    ])
-    assert (row.test_s, row.other_tool_s, row.model_s) == (0.0, 10.0, 20.0)
+# ---------------------------------------------------------------- resolve
 
 
-def test_phase_case6_typed_prompt_first():
-    row = one_window([
-        prompt(0, "a", "just a typed prompt"),
-        prompt(15, "a", PHASE1),
-        stop(70, "a"),
-    ])
-    assert row.phase1_s == 55.0
+def make_claude(tmp_path: Path, names=("sample-thread.jsonl", "claude_code_events.jsonl")) -> Path:
+    cdir = tmp_path / ".claude"
+    cdir.mkdir()
+    for n in names:
+        (cdir / n).write_text("{}\n")
+    return cdir
 
 
-def test_results_paired_by_id_not_order():
-    row = one_window([
-        prompt(0, "a", PHASE1),
-        tool_use(10, "a", "first", "Bash", {"command": "pytest"}),
-        tool_use(20, "a", "second", "Read"),
-        tool_result(30, "a", "second"),
-        tool_result(50, "a", "first"),
-        stop(60, "a"),
-    ])
-    assert row.test_s == 40.0
-    assert row.other_tool_s == 0.0
-    assert row.model_s == 20.0
+def test_58_resolve_order_and_newest(tmp_path):
+    cdir = make_claude(tmp_path, ("old.jsonl", "new.jsonl", "claude_code_events.jsonl"))
+    os.utime(cdir / "old.jsonl", (1000, 1000))
+    os.utime(cdir / "new.jsonl", (2000, 2000))
+    os.utime(cdir / "claude_code_events.jsonl", (3000, 3000))
+    life, cli = resolve_event_sources(tmp_path)
+    assert life == cdir / "new.jsonl" and cli == cdir / "claude_code_events.jsonl"
+    # swap: the older one becomes newest
+    os.utime(cdir / "old.jsonl", (4000, 4000))
+    assert resolve_event_sources(tmp_path)[0] == cdir / "old.jsonl"
+    # named thread read though another is newer
+    life, cli = resolve_event_sources(tmp_path, "new")
+    assert life == cdir / "new.jsonl" and cli == cdir / "claude_code_events.jsonl"
 
 
-def test_call_clipped_to_span():
-    row = one_window([
-        tool_use(5, "a", "early", "Read"),
-        tool_result(8, "a", "early"),
-        prompt(10, "a", PHASE1),
-        tool_use(20, "a", "late", "Read"),
-        tool_result(500, "other", "late"),
-        stop(30, "a"),
-    ])
-    # "early" lies before the span; "late" is clipped to the span end (30)
-    assert row.phase1_s == 20.0
-    assert row.other_tool_s == 10.0
-    assert row.model_s == 10.0
+def test_58_resolve_directory_candidate(tmp_path):
+    cdir = make_claude(tmp_path, ("file.jsonl",))
+    (cdir / "dir.jsonl").mkdir()
+    os.utime(cdir / "file.jsonl", (1000, 1000))
+    os.utime(cdir / "dir.jsonl", (2000, 2000))
+    assert resolve_event_sources(tmp_path)[0] == cdir / "dir.jsonl"
 
 
-def test_phase_prompt_without_session_opens_no_span():
-    row = one_window([
-        {"type": "user_prompt_submit", "timestamp": ts(0), "prompt": PHASE1},
-        stop(50, "a"),
-    ])
-    assert row.phases == 1
-    assert row.phase1_s is None
-
-
-def test_overlapping_sessions_union():
-    row = one_window([
-        prompt(0, "a", PHASE1), stop(50, "a"),
-        prompt(30, "b", PHASE1), stop(80, "b"),
-    ])
-    assert row.phase1_s == 80.0
-
-
-def test_span_extends_to_latest_record():
-    row = one_window([
-        prompt(0, "a", PHASE1), stop(10, "a"), tool_result(40, "a", "q"),
-    ])
-    assert row.phase1_s == 40.0
-
-
-# --------------------------------------------------------------------------
-# resolve_event_sources and read_jsonl
-# --------------------------------------------------------------------------
-
-
-def _touch(path: Path, mtime: float) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.exists():
-        path.write_text("")
-    os.utime(path, (mtime, mtime))
-
-
-def test_resolver_tuple_order(tmp_path):
-    claude = tmp_path / ".claude"
-    _touch(claude / "a.jsonl", 100)
-    expected_cli = tmp_path / ".claude" / "claude_code_events.jsonl"
-    assert resolve_event_sources(tmp_path) == (claude / "a.jsonl", expected_cli)
-    assert resolve_event_sources(tmp_path, "a") == (claude / "a.jsonl", expected_cli)
-
-
-def test_resolver_newest_lifecycle_ignores_newer_hook_log(tmp_path):
-    claude = tmp_path / ".claude"
-    _touch(claude / "old.jsonl", 100)
-    _touch(claude / "new.jsonl", 200)
-    _touch(claude / "claude_code_events.jsonl", 300)
-    assert resolve_event_sources(tmp_path)[0] == claude / "new.jsonl"
-    # and the other way around: the older one is not picked just by name
-    _touch(claude / "old.jsonl", 250)
-    assert resolve_event_sources(tmp_path)[0] == claude / "old.jsonl"
-
-
-def test_resolver_named_thread_even_if_other_newer(tmp_path):
-    claude = tmp_path / ".claude"
-    _touch(claude / "mine.jsonl", 100)
-    _touch(claude / "other.jsonl", 500)
-    lifecycle, cli = resolve_event_sources(tmp_path, "mine")
-    assert lifecycle == claude / "mine.jsonl"
-    assert cli == claude / "claude_code_events.jsonl"
-
-
-def test_resolver_directory_candidate(tmp_path):
-    claude = tmp_path / ".claude"
-    _touch(claude / "file.jsonl", 100)
-    (claude / "dir.jsonl").mkdir()
-    os.utime(claude / "dir.jsonl", (200, 200))
-    lifecycle, _ = resolve_event_sources(tmp_path)
-    assert lifecycle == claude / "dir.jsonl"
-    with pytest.raises(OSError):
-        load_rollup(tmp_path)
-
-
-def test_resolver_errors(tmp_path):
-    with pytest.raises(FileNotFoundError) as exc:
+def test_62_not_found_messages(tmp_path):
+    with pytest.raises(FileNotFoundError) as e:
         resolve_event_sources(tmp_path)
-    assert str(exc.value) == f".claude directory not found: {tmp_path / '.claude'}"
-    with pytest.raises(FileNotFoundError) as exc:
-        resolve_event_sources(tmp_path, "t")
-    assert str(exc.value) == f".claude directory not found: {tmp_path / '.claude'}"
-
-    claude = tmp_path / ".claude"
-    claude.mkdir()
-    with pytest.raises(FileNotFoundError) as exc:
-        resolve_event_sources(tmp_path, "t")
-    assert str(exc.value) == f"Lifecycle file not found: {claude / 't.jsonl'}"
-
-    _touch(claude / "claude_code_events.jsonl", 100)
-    with pytest.raises(FileNotFoundError) as exc:
-        resolve_event_sources(tmp_path)
-    assert str(exc.value) == f"No lifecycle candidate found in {claude}"
-
-
-def test_claude_regular_file(tmp_path):
-    (tmp_path / ".claude").write_text("not a directory")
-    expected = f".claude directory not found: {tmp_path / '.claude'}"
+    assert str(e.value) == f".claude directory not found: {tmp_path / '.claude'}"
+    (tmp_path / ".claude").write_text("regular file")
     for thread in (None, "t"):
-        with pytest.raises(FileNotFoundError) as exc:
+        with pytest.raises(FileNotFoundError) as e:
             resolve_event_sources(tmp_path, thread)
-        assert str(exc.value) == expected
+        assert str(e.value) == f".claude directory not found: {tmp_path / '.claude'}"
+    (tmp_path / ".claude").unlink()
+    cdir = make_claude(tmp_path, ("claude_code_events.jsonl",))
+    with pytest.raises(FileNotFoundError) as e:
+        resolve_event_sources(tmp_path, "t")
+    assert str(e.value) == f"Lifecycle file not found: {cdir / 't.jsonl'}"
+    with pytest.raises(FileNotFoundError) as e:
+        resolve_event_sources(tmp_path)
+    assert str(e.value) == f"No lifecycle candidate found in {cdir}"
 
 
-def test_read_jsonl_missing_and_directory(tmp_path):
+def test_load_rollup_missing_cli_stream(tmp_path):
+    cdir = tmp_path / ".claude"
+    write_lines(cdir / "t.jsonl", [start(1, 0), end(1, 5, 5.0)])
+    rows = load_rollup(tmp_path)
+    assert len(rows) == 1 and rows[0].tool_calls == 0
+
+
+# ---------------------------------------------------------------- read_jsonl
+
+
+def test_59_read_jsonl(tmp_path):
     assert read_jsonl(tmp_path / "nope.jsonl") == []
     with pytest.raises(OSError):
         read_jsonl(tmp_path)
-
-
-def test_read_jsonl_bad_bytes_and_lines(tmp_path):
-    path = tmp_path / "x.jsonl"
-    path.write_bytes(
-        b'{"a": 1}\n'
-        b"not json at all\n"
-        b"[1, 2]\n"
-        b'"just a string"\n'
-        b"\n"
-        b'{"s": "bad\xff\xfebytes"}\n'
-        b"\xff\xfe garbage line\n"
-        b'{"b": 2}\n'
+    p = tmp_path / "x.jsonl"
+    p.write_bytes(
+        b'{"a": 1}\nnot json\n[1, 2]\n"str"\n3\n\n{"s": "bad \xff byte"}\n\xff\xfe junk\n'
+        + b"[" * 200000
+        + b'\n{"z": 2}\n'
     )
-    records = read_jsonl(path)
-    assert records == [{"a": 1}, {"s": "bad��bytes"}, {"b": 2}]
+    assert read_jsonl(p) == [{"a": 1}, {"s": "bad � byte"}, {"z": 2}]
 
 
-def test_load_rollup_on_tmp_copy_matches_fixture(tmp_path):
-    shutil.copytree(FIXTURE, tmp_path / "proj")
-    assert load_rollup(tmp_path / "proj") == load_rollup(FIXTURE)
-    assert load_rollup(tmp_path / "proj", "sample-thread") == load_rollup(FIXTURE)
+# ---------------------------------------------------------------- phase times
 
 
-# --------------------------------------------------------------------------
-# Project discovery (M3)
-# --------------------------------------------------------------------------
-
-SAMPLE_ROOT = Path(__file__).parent / "fixtures" / "sample_root"
-
-
-def _make_stream(project: Path, name: str, records: list[dict], mtime: float | None = None) -> Path:
-    path = project / ".claude" / name
-    write_jsonl(path, records)
-    if mtime is not None:
-        os.utime(path, (mtime, mtime))
-    return path
-
-
-def _copy_root(tmp_path: Path) -> Path:
-    root = tmp_path / "root"
-    shutil.copytree(SAMPLE_ROOT, root)
-    return root
+def test_1_spans_union_and_notice():
+    cli = [
+        prompt(10, "a"), stop(70, "a"),
+        prompt(80, "a", "<task-notification>x"), stop(90, "a"),
+        prompt(120, "b"), stop(150, "b"),
+        prompt(180, "c", P2), stop(225, "c"),
+    ]
+    row = closed_row(cli)
+    assert row.phase1_s == 110.0 and row.phase2_s == 45.0
+    assert closed_row(cli[:-2]).phase2_s is None
+    assert closed_row(cli + [result(100, "a", "zz")]).phase1_s == 120.0
+    overlap = [prompt(0, "a"), stop(50, "a"), prompt(30, "b"), stop(80, "b")]
+    assert closed_row(overlap).phase1_s == 80.0
 
 
-def test_project_info_fields_in_order():
-    assert list(ProjectInfo.__dataclass_fields__) == [
-        "name", "path", "milestones", "latest_status", "modified",
+def phase_records_case2():
+    return [
+        prompt(0, "a"),
+        tool_use(10, "a", "p1", "Bash", ".venv/bin/pytest -q"), result(40, "a", "p1"),
+        tool_use(20, "a", "r1"), result(25, "a", "r1"),
+        tool_use(50, "a", "g1", "Bash", "git status"), result(60, "a", "g1"),
+        tool_use(70, "a", "r2"), result(80, "a", "r2"),
+        tool_use(75, "a", "r3"), result(85, "a", "r3"),
+        stop(120, "a"),
+        prompt(130, "c", P2),
+        tool_use(140, "c", "p2", "Bash", "python -m pytest tests"), result(170, "c", "p2"),
+        tool_use(172, "c", "r4"), result(175, "c", "r4"),
+        stop(180, "c"),
     ]
 
 
-def test_list_projects_fixture_counts_and_skips_non_project():
-    infos = {i.name: i for i in list_projects(SAMPLE_ROOT)}
-    assert set(infos) == {"alpha", "beta"}
-    assert (infos["alpha"].milestones, infos["alpha"].latest_status) == (2, "complete")
-    assert (infos["beta"].milestones, infos["beta"].latest_status) == (1, "")
-    assert infos["alpha"].path == SAMPLE_ROOT / "alpha"
-    assert infos["alpha"].modified > 0
+def test_2_splits_and_other():
+    cli = phase_records_case2()
+    rows = build_rollup([start(1, 0), end(1, 185, 185)], cli)
+    r = rows[0]
+    assert (r.phase1_s, r.phase2_s) == (120.0, 50.0)
+    assert (r.p1_llm_s, r.p1_test_s, r.p2_llm_s, r.p2_test_s) == (65.0, 30.0, 17.0, 30.0)
+    assert r.other_s == 43.0
+    assert r.p1_llm_s + r.p1_test_s + r.p2_llm_s + r.p2_test_s + r.other_s == r.duration_s
+    cli3 = cli + [prompt(181, "d", P3), stop(183, "d")]
+    r3 = build_rollup([start(1, 0), end(1, 185, 185)], cli3)[0]
+    assert r3.phases == 3
+    assert (r3.phase1_s, r3.phase2_s, r3.p1_llm_s, r3.p1_test_s) == (120.0, 50.0, 65.0, 30.0)
+    assert (r3.p2_llm_s, r3.p2_test_s, r3.other_s) == (17.0, 30.0, 43.0)
 
 
-def test_list_projects_is_read_only():
-    before = _snapshot(SAMPLE_ROOT)
-    assert before
-    list_projects(SAMPLE_ROOT)
-    assert _snapshot(SAMPLE_ROOT) == before
+def test_3_missing_tool_use_id():
+    cli = [prompt(0), tool_use(10, tid=None, name="Bash", cmd="pytest"), result(40, tid="x"), stop(60)]
+    r = closed_row(cli)
+    assert r.phase1_s == 60.0
+    assert (r.p1_llm_s, r.p1_test_s, r.other_s) == (None, None, None)
+    cli[1]["tool_use_id"] = 7
+    r = closed_row(cli)
+    assert (r.p1_llm_s, r.p1_test_s, r.other_s) == (None, None, None)
 
 
-@pytest.mark.parametrize("newer", ["alpha", "beta"])
-def test_list_projects_newest_first(tmp_path, newer):
-    root = _copy_root(tmp_path)
-    older = "beta" if newer == "alpha" else "alpha"
-    for name, when in ((newer, 2_000_000_000), (older, 1_000_000_000)):
-        for stream in (root / name / ".claude").glob("*.jsonl"):
-            os.utime(stream, (when, when))
-    assert [i.name for i in list_projects(root)] == [newer, older]
+def test_3_none_split_is_per_phase():
+    cli = [
+        prompt(0), tool_use(5, tid=None), stop(20),
+        prompt(30, "b", P2), stop(50, "b"),
+    ]
+    r = closed_row(cli)
+    assert r.p1_llm_s is None and r.p2_llm_s == 20.0 and r.p2_test_s == 0.0
+    assert r.other_s is None
 
 
-def test_list_projects_tie_breaks_by_name(tmp_path):
-    for name in ("zeta", "beta", "alpha", "gamma"):
-        _make_stream(tmp_path / name, "t.jsonl", [start(1)], mtime=1_500_000_000)
-    assert [i.name for i in list_projects(tmp_path)] == ["alpha", "beta", "gamma", "zeta"]
+def test_4_unanswered_calls():
+    cli = [prompt(0), tool_use(30, tid="u", name="Bash", cmd="uv run pytest"), tool_use(40, tid="r"), result(45, tid="r")]
+    r = closed_row(cli)
+    assert r.phase1_s == 45.0 and r.p1_test_s == 10.0 and r.p1_llm_s == 30.0
+    assert r.errors == 1
+    cli = [prompt(0, "a"), tool_use(30, "a", "u", "Bash", "uv run pytest"), prompt(35, "b", P2)]
+    assert closed_row(cli).errors == 0
+    for sid_form in ("absent", None):
+        a = tool_use(10, tid="x")
+        b = tool_use(20, tid="y")
+        for rec in (a, b):
+            if sid_form == "absent":
+                del rec["session_id"]
+            else:
+                rec["session_id"] = None
+        r = closed_row([a, b])
+        assert (r.tool_calls, r.errors) == (2, 0)
 
 
-@pytest.mark.parametrize("newest", ["a.jsonl", "b.jsonl", "c.jsonl"])
-def test_modified_is_newest_stream_mtime(tmp_path, newest):
-    project = tmp_path / "p"
-    times = {"a.jsonl": 1_000_000_000, "b.jsonl": 1_000_000_100, "c.jsonl": 1_000_000_200}
-    times[newest] = 1_900_000_000
-    for name, when in times.items():
-        _make_stream(project, name, [start(1)], mtime=when)
-    (info,) = list_projects(tmp_path)
-    assert info.modified == 1_900_000_000
+@pytest.mark.parametrize(
+    "name,cmd,is_test",
+    [
+        ("Bash", ".venv/bin/pytest -q tests/test_data.py", True),
+        ("Bash", "python -m pytest", True),
+        ("Bash", "ls .pytest_cache", False),
+        ("Bash", "cat pytest.ini", False),
+        ("Bash", "pip install pytest-timeout", False),
+        ("Bash", "git diff", False),
+        ("Read", "pytest", False),
+    ],
+)
+def test_5_test_command(name, cmd, is_test):
+    cli = [prompt(0), tool_use(10, tid="t", name=name, cmd=cmd), result(20, tid="t"), stop(30)]
+    r = closed_row(cli)
+    assert r.p1_test_s == (10.0 if is_test else 0.0)
+    assert r.p1_llm_s == 20.0  # the 10 s call is tool time either way
 
 
-def test_streamless_project_sorts_last(tmp_path):
-    (tmp_path / "aaa" / ".claude").mkdir(parents=True)
-    _make_stream(tmp_path / "zzz", "t.jsonl", [start(1)], mtime=1_000_000_000)
-    infos = list_projects(tmp_path)
-    assert [i.name for i in infos] == ["zzz", "aaa"]
-    assert (infos[1].modified, infos[1].milestones, infos[1].latest_status) == (0.0, 0, "")
+@pytest.mark.parametrize("tool_input", [None, "ls"])
+def test_5_non_object_tool_input(tool_input):
+    call = tool_use(10, tid="t", name="Bash")
+    call["tool_input"] = tool_input
+    r = closed_row([prompt(0), call, result(20, tid="t"), stop(30)])
+    assert r.p1_test_s == 0.0 and r.p1_llm_s == 20.0
 
 
-def test_permission_failure_isolated(tmp_path):
-    root = _copy_root(tmp_path)
-    locked = root / "locked"
-    (locked / ".claude").mkdir(parents=True)
-    locked.chmod(0)
-    try:
-        if os.access(locked / ".claude", os.F_OK):
-            pytest.skip("chmod 000 is not enforced for this user")
-        assert {i.name for i in list_projects(root)} == {"alpha", "beta"}
-    finally:
-        locked.chmod(0o755)
+def test_6_phase_naming_and_no_session():
+    typed = prompt(0, "a", "just do it")
+    r = closed_row([typed, prompt(15, "a"), stop(70, "a")])
+    assert r.phase1_s == 55.0
+    r = closed_row([prompt(0, None), stop(50, "a")])
+    assert r.phases == 1 and r.phase1_s is None
 
 
-def test_unreadable_stream_degrades_that_project_only(tmp_path):
-    root = _copy_root(tmp_path)
-    (root / "gamma" / ".claude" / "gamma-thread.jsonl").mkdir(parents=True)
-    infos = {i.name: i for i in list_projects(root)}
-    assert set(infos) == {"alpha", "beta", "gamma"}
-    assert (infos["gamma"].milestones, infos["gamma"].latest_status) == (0, "")
-    assert infos["alpha"].milestones == 2
+# ---------------------------------------------------------------- open row
 
 
-def test_latest_status_is_last_window_not_first(tmp_path):
-    stream = _make_stream(tmp_path / "p", "t.jsonl", [start(1, ts(0)), start(2, ts(10))])
-    (info,) = list_projects(tmp_path)
-    assert (info.milestones, info.latest_status) == (2, "")
-    with open(stream, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(end(2, ts(20))) + "\n")
-    (info,) = list_projects(tmp_path)
-    assert info.latest_status == "complete"
+def live_records():
+    return [prompt(0), tool_use(30, tid="u", name="Bash", cmd="uv run pytest")]
 
 
-def test_list_projects_unlistable_root_raises(tmp_path):
-    with pytest.raises(OSError):
-        list_projects(tmp_path / "missing")
+def test_7_live_row():
+    r = open_row(live_records(), at(50))
+    assert (r.duration_s, r.p1_test_s, r.p1_llm_s, r.other_s) == (50.0, 20.0, 30.0, 0.0)
+    assert r.activity == "P1 Test"
+    r = open_row(live_records(), at(60))
+    assert (r.duration_s, r.p1_test_s, r.other_s) == (60.0, 30.0, 0.0)
+    r = open_row(live_records(), None)
+    assert r.phase1_s == 30.0 and r.p1_test_s == 0.0
+    assert r.duration_s is None and r.other_s is None and r.activity == ""
 
 
-# --------------------------------------------------------------------------
-# Feed (M4)
-# --------------------------------------------------------------------------
+def test_8_stale():
+    base = open_row(live_records(), None)
+    stale = open_row(live_records(), at(30 + STALE_AFTER_S + 1))
+    assert stale.activity == "(stale)"
+    assert stale == MilestoneRollup(**{**base.__dict__, "activity": "(stale)"})
+    assert open_row(live_records(), at(30 + STALE_AFTER_S - 1)).activity == "P1 Test"
+    assert open_row(live_records(), at(30 + STALE_AFTER_S)).activity == "P1 Test"
 
 
-def dt(seconds: float) -> datetime:
-    return datetime(2026, 1, 1, 10, tzinfo=timezone.utc) + timedelta(seconds=seconds)
+def test_8_stale_with_no_records_uses_start():
+    assert open_row([], at(STALE_AFTER_S + 1)).activity == "(stale)"
+    assert open_row([], at(STALE_AFTER_S)).activity == "Other"
 
 
-def feed_of(events: list[dict], lifecycle: list[dict] | None = None) -> list[FollowEvent]:
-    return build_feed(lifecycle if lifecycle is not None else [start(1), end(1, ts(600))], events)
+def test_9_activity_names():
+    assert open_row([], at(5)).activity == "Other"
+    assert open_row([prompt(0)], at(5)).activity == "P1 LLM"
+    assert open_row([prompt(0), tool_use(2), result(3)], at(5)).activity == "P1 LLM"
+    assert open_row([prompt(0), tool_use(2)], at(5)).activity == "Other"
+    assert open_row([prompt(0), stop(2)], at(5)).activity == "Other"
+    assert open_row([prompt(0), stop(2), prompt(3, "b", P2)], at(5)).activity == "P2 LLM"
+    p2test = [prompt(0, "b", P2), tool_use(2, "b", "t", "Bash", ".venv/bin/pytest -q")]
+    assert open_row(p2test, at(5)).activity == "P2 Test"
+    assert open_row([prompt(0, "a", "typed words")], at(5)).activity == "Other"
+    assert open_row([prompt(0, "a", P3)], at(5)).activity == "Other"
 
 
-def only_cli(feed: list[FollowEvent]) -> list[FollowEvent]:
+def test_9_equal_timestamp_tie():
+    later_prompt = [prompt(0), stop(30), prompt(30, "b", P2)]
+    r = open_row(later_prompt, at(40))
+    assert r.activity == "P2 LLM" and r.p2_llm_s == 10.0
+    later_stop = [prompt(0), prompt(30, "b", P2), stop(30)]
+    r = open_row(later_stop, at(40))
+    assert r.activity == "Other" and r.p2_llm_s == 0.0
+
+
+def test_10_gap_accumulates_in_other():
+    cli = [prompt(0), stop(20)]
+    r = open_row(cli, at(30))
+    assert (r.other_s, r.p1_llm_s) == (10.0, 20.0)
+    r = open_row(cli, at(45))
+    assert (r.other_s, r.p1_llm_s) == (25.0, 20.0)
+    lifecycle = [start(1, -100), end(1, -50, 50.0), start(2, 0)]
+    rows_now = build_rollup(lifecycle, cli, at(30))
+    rows_none = build_rollup(lifecycle, cli, None)
+    assert rows_now[0] == rows_none[0]
+
+
+def test_11_no_float_drift():
+    cli = [prompt(0), tool_use(34.234786, tid="u", name="Bash", cmd="uv run pytest")]
+    r = open_row(cli, at(50.061567))
+    assert r.other_s == 0.0
+    assert r.duration_s == 50.061567
+
+
+def test_12_now_clamped():
+    r = open_row(live_records(), at(25))
+    assert (r.duration_s, r.p1_llm_s, r.p1_test_s, r.other_s) == (30.0, 30.0, 0.0, 0.0)
+
+
+def test_naive_now_treated_as_utc():
+    r = open_row(live_records(), at(50).replace(tzinfo=None))
+    assert r.duration_s == 50.0
+
+
+def test_closed_rows_ignore_now():
+    lifecycle = [start(1, 0), end(1, 100, 100.0)]
+    cli = live_records()
+    assert build_rollup(lifecycle, cli, at(5000)) == build_rollup(lifecycle, cli, None)
+
+
+# ---------------------------------------------------------------- read-only
+
+
+def test_no_writes_in_tmp_copy(tmp_path):
+    proj = tmp_path / "proj"
+    shutil.copytree(FIXTURE, proj)
+    snap = lambda: {
+        p: (p.read_bytes(), p.stat().st_mtime_ns) for p in proj.rglob("*") if p.is_file()
+    }
+    before, names = snap(), sorted(proj.rglob("*"))
+    load_rollup(proj, now=at(0))
+    assert snap() == before and sorted(proj.rglob("*")) == names
+
+
+# ==========================================================================
+# Feed (build_feed / load_feed / attribute_milestone)
+# ==========================================================================
+
+from delta_tui.data import (  # noqa: E402
+    FollowEvent,
+    attribute_milestone,
+    build_feed,
+    load_feed,
+)
+
+
+def snap(root: Path) -> dict[str, tuple[bytes, int]]:
+    return {
+        str(p): (p.read_bytes(), p.stat().st_mtime_ns)
+        for p in sorted(root.rglob("*"))
+        if p.is_file()
+    }
+
+
+def non_ms(feed):
     return [e for e in feed if e.kind not in ("milestone_start", "milestone_end")]
 
 
-def test_feed_exports_and_fields():
-    assert list(FollowEvent.__dataclass_fields__) == [
+def kinds(feed):
+    return [e.kind for e in non_ms(feed)]
+
+
+def test_followevent_fields_and_exports():
+    import dataclasses
+
+    assert [f.name for f in dataclasses.fields(FollowEvent)] == [
         "kind", "ts", "milestone", "label", "phase", "is_error",
     ]
-    for name in ("MilestoneWindow", "MilestoneRollup", "read_jsonl", "resolve_event_sources",
-                 "milestone_windows", "prompt_phase", "build_rollup", "load_rollup",
-                 "ProjectInfo", "list_projects",
-                 "FollowEvent", "attribute_milestone", "build_feed", "load_feed"):
+    ev = FollowEvent("stop", at(0), None)
+    assert ev.label == "" and ev.phase is None and ev.is_error is False
+    for name in ("FollowEvent", "attribute_milestone", "build_feed", "load_feed"):
         assert name in delta_tui.__all__
-        assert getattr(delta_tui, name) is getattr(delta_tui.data, name)
-    for screen in ("RollupScreen", "SelectionScreen", "FeedScreen"):
-        assert screen not in delta_tui.__all__
+        assert getattr(delta_tui, name) is getattr(data, name)
 
 
-def _win(index, s, e):
-    return MilestoneWindow(index, dt(s), None if e is None else dt(e), "", None)
-
-
-def test_attribute_milestone_first_in_start_order_and_open():
-    windows = [_win(1, 0, 10), _win(2, 10, 20), _win(3, 30, None)]
-    assert attribute_milestone(dt(5), windows) == 1
-    assert attribute_milestone(dt(10), windows) == 1  # shared instant: earliest window
-    assert attribute_milestone(dt(15), windows) == 2
-    assert attribute_milestone(dt(25), windows) is None
-    assert attribute_milestone(dt(30), windows) == 3
-    assert attribute_milestone(dt(9999), windows) == 3  # open window is unbounded
-    assert attribute_milestone(dt(1), []) is None
-
-
-def test_build_feed_sample_run_ordered_and_read_only():
-    before = _snapshot(FIXTURE)
+def test_sample_run_feed_order_error_and_read_only():
+    before = snap(FIXTURE)
     feed = load_feed(FIXTURE)
-    assert _snapshot(FIXTURE) == before
-    assert [e.ts for e in feed] == sorted(e.ts for e in feed)
-    errors = [e for e in feed if e.is_error]
-    assert len(errors) == 1
-    assert (errors[0].kind, errors[0].label, errors[0].milestone) == ("tool", "Edit", 1)
-    starts = [e for e in feed if e.kind == "milestone_start"]
-    assert [e.milestone for e in starts] == [1, 2, 3]
+    assert snap(FIXTURE) == before
+    stamps = [e.ts for e in feed]
+    assert stamps == sorted(stamps)
+    errs = [e for e in feed if e.is_error]
+    assert len(errs) == 1
+    assert errs[0].kind == "tool" and errs[0].label == "Edit" and errs[0].milestone == 1
+    assert [e.kind for e in feed].count("milestone_start") == 3
     ends = [e for e in feed if e.kind == "milestone_end"]
     assert [(e.milestone, e.label) for e in ends] == [(1, "complete"), (2, "complete")]
+    prompts = [e for e in feed if e.kind == "prompt"]
+    assert [(e.milestone, e.phase) for e in prompts] == [(1, 1), (2, 1)]
+    assert not any(e.kind == "write" for e in feed)
 
 
-def test_feed_phase_records_and_stop_pairing():
-    events = [
-        prompt(10, "a", PHASE1),
-        tool_use(11, session="a", use_id="1"),
-        stop(12, "a"),
-        prompt(13, "a", "<task-notification>done</task-notification>"),
-        tool_use(14, session="a", use_id="2"),
-        stop(15, "a"),
-        prompt(16, "b", PHASE2),
-        stop(17, "b"),
+def test_success_result_emits_no_tool():
+    feed = build_feed([start(1, 0)], [tool_use(1), result(2)])
+    assert [e.kind for e in feed] == ["milestone_start", "tool"]
+
+
+def bash_writes(writes="__absent__", sec=10, tid="w1"):
+    extra = {} if writes == "__absent__" else {"writes": writes}
+    return tool_use(sec, tid=tid, name="Bash", **extra)
+
+
+PATHS = ["/b/tests/test_x.py", "/b/conftest.py"]
+
+
+def test_writes_success_error_none_and_nonlist():
+    life = [start(1, 0)]
+    f = non_ms(build_feed(life, [bash_writes(PATHS), result(11, tid="w1")]))
+    assert [e.kind for e in f] == ["tool", "write"]
+    assert f[0].label == "Bash"
+    assert f[1].label == "test_x.py, conftest.py" and f[1].ts == at(11)
+    assert f[1].milestone == 1
+
+    f = non_ms(build_feed(life, [bash_writes(PATHS),
+                                 result(11, tid="w1", is_error=True, tool_name="Bash")]))
+    assert [e.kind for e in f] == ["tool", "tool", "write"]
+    assert [e.is_error for e in f] == [False, True, False]
+
+    f = non_ms(build_feed(life, [bash_writes(PATHS)]))
+    assert [e.kind for e in f] == ["tool"]
+
+    for w in ([], "__absent__", "x.py", {"a": "/b/x.py"}, None):
+        f = non_ms(build_feed(life, [bash_writes(w), result(11, tid="w1")]))
+        assert [e.kind for e in f] == ["tool"], w
+
+
+def test_two_results_give_one_write_at_the_first():
+    f = non_ms(build_feed([start(1, 0)], [
+        bash_writes(PATHS), result(12, tid="w1"), result(11, tid="w1"),
+    ]))
+    assert [e.kind for e in f] == ["tool", "write"]
+    assert f[1].ts == at(11)
+
+
+def test_write_non_string_paths():
+    life = [start(1, 0)]
+    f = non_ms(build_feed(life, [bash_writes([7, "/b/x.py"]), result(11, tid="w1")]))
+    assert [e.kind for e in f] == ["tool", "write"] and f[1].label == "x.py"
+    f = non_ms(build_feed(life, [bash_writes([7]), result(11, tid="w1")]))
+    assert [e.kind for e in f] == ["tool"]
+
+
+def test_result_for_unrelated_id_gives_no_write():
+    f = non_ms(build_feed([start(1, 0)], [bash_writes(PATHS), result(11, tid="other")]))
+    assert [e.kind for e in f] == ["tool"]
+
+
+def test_phase_prompt_stop_filtering():
+    cli = [
+        prompt(1, "a"), tool_use(2, "a", "t1"), stop(3, "a"),
+        prompt(4, "a", text="<task-notification>done"),
+        tool_use(5, "a", "t2"), stop(6, "a"),
+        prompt(7, "b", text=P2), stop(8, "b"),
     ]
-    cli = only_cli(feed_of(events))
-    assert [e.kind for e in cli] == ["prompt", "tool", "stop", "tool", "prompt", "stop"]
-    assert [e.phase for e in cli if e.kind == "prompt"] == [1, 2]
+    f = non_ms(build_feed([start(1, 0)], cli))
+    assert [e.kind for e in f] == ["prompt", "tool", "stop", "tool", "prompt", "stop"]
+    assert [e.phase for e in f if e.kind == "prompt"] == [1, 2]
+    assert [e.ts for e in f if e.kind == "stop"] == [at(3), at(8)]
 
 
-def test_feed_prompt_without_phase_emits_nothing():
-    typed = prompt(10, "a", "please fix the bug")
-    no_prompt = {"type": "user_prompt_submit", "timestamp": ts(11), "session_id": "a"}
-    assert only_cli(feed_of([typed, no_prompt])) == []
-    # ...and neither opens a session, so that session's stop emits nothing too.
-    assert only_cli(feed_of([typed, no_prompt, stop(12, "a")])) == []
+def test_no_prompt_or_typed_prompt_emit_nothing_and_sessionless_stop_emits():
+    nokey = {"type": "user_prompt_submit", "timestamp": ts(1), "session_id": "a"}
+    typed = prompt(2, "a", text="please fix the bug")
+    bare = {"type": "stop", "timestamp": ts(3)}
+    f = non_ms(build_feed([start(1, 0)], [nokey, typed, bare]))
+    assert [e.kind for e in f] == ["stop"]
 
 
-def test_feed_stop_without_session_id_emits_stop():
-    no_session = {"type": "stop", "timestamp": ts(13)}
-    cli = only_cli(feed_of([prompt(10, "a", "typed"), no_session]))
-    assert [e.kind for e in cli] == ["stop"]
+def test_notice_between_phase_prompt_and_stop_and_orphan_stops():
+    f = non_ms(build_feed([start(1, 0)], [
+        prompt(1, "a"), prompt(2, "a", text="<task-notification>x"), stop(3, "a"),
+        stop(4, "x"), prompt(5, "x", text="typed"), stop(6, "x"),
+    ]))
+    assert [e.kind for e in f] == ["prompt", "stop"]
+    assert f[1].ts == at(3)
 
 
-def test_feed_notice_in_session():
-    events = [
-        prompt(10, "a", PHASE1),
-        prompt(11, "a", "<task-notification>n</task-notification>"),
-        stop(12, "a"),
+def test_phase_values_across_retry_and_notice():
+    f = build_feed([start(1, 0)], [
+        prompt(1, "a"), prompt(2, "a", text="<task-notification>x"),
+        prompt(3, "b"), prompt(4, "c", text=P2),
+        {"type": "user_prompt_submit", "timestamp": ts(5), "session_id": "d"},
+    ])
+    assert [e.phase for e in f if e.kind == "prompt"] == [1, 1, 2]
+
+
+def test_stop_pairs_only_with_a_later_phase_prompt():
+    f = non_ms(build_feed([start(1, 0)], [stop(1, "a"), prompt(2, "a"), stop(3, "a")]))
+    assert [(e.kind, e.ts) for e in f] == [("prompt", at(2)), ("stop", at(3))]
+
+
+INTERRUPTED = [start(1, 0), start(2, 100), end(2, 200, 100.0)]
+
+
+def test_attribution_on_interrupted_records():
+    cli = [tool_use(50, tid="t1"), tool_use(150, tid="t2")]
+    feed = build_feed(INTERRUPTED, cli)
+    tools = [e for e in feed if e.kind == "tool"]
+    assert [e.milestone for e in tools] == [1, 2]
+    assert [e.milestone for e in feed if e.kind == "milestone_start"] == [1, 2]
+    feed = build_feed(INTERRUPTED, cli + [tool_use(100, tid="t3")])
+    at_start = [e for e in feed if e.kind == "tool" and e.ts == at(100)]
+    assert [e.milestone for e in at_start] == [1]
+
+
+def test_attribute_milestone_sorts_and_handles_open_and_none():
+    wins = milestone_windows(INTERRUPTED)
+    assert attribute_milestone(at(100), wins) == 1
+    assert attribute_milestone(at(100), list(reversed(wins))) == 1
+    assert attribute_milestone(at(150), list(reversed(wins))) == 2
+    assert attribute_milestone(at(-1), wins) is None
+    assert attribute_milestone(at(500), wins) is None
+    open_wins = milestone_windows([start(3, 10)])
+    assert open_wins[0].end is None
+    assert attribute_milestone(at(9999), open_wins) == 3
+    assert attribute_milestone(at(0), open_wins) is None
+    assert attribute_milestone(at(0), []) is None
+
+
+def test_milestone_events_carry_own_index_and_skip_bad_records():
+    life = [
+        start(1, 0),
+        {"event_type": "MILESTONE_START", "milestone_index": 2, "timestamp": "nope"},
+        {"event_type": "MILESTONE_START", "timestamp": ts(5)},
+        {"event_type": "MILESTONE_END", "milestone_index": 3},
+        end(1, 10, 10.0, status="failed"),
     ]
-    assert [e.kind for e in only_cli(feed_of(events))] == ["prompt", "stop"]
-
-
-def test_feed_stop_in_session_without_phase_prompt():
-    events = [stop(10, "x"), prompt(11, "x", "typed"), stop(12, "x")]
-    assert only_cli(feed_of(events)) == []
-
-
-def test_feed_retry_phases():
-    events = [
-        prompt(10, "a", PHASE1),
-        stop(11, "a"),
-        prompt(12, "b", PHASE1),
-        stop(13, "b"),
-        prompt(14, "c", PHASE2),
-        stop(15, "c"),
-    ]
-    cli = only_cli(feed_of(events))
-    assert [e.phase for e in cli if e.kind == "prompt"] == [1, 1, 2]
-    assert [e.kind for e in cli].count("stop") == 3
-
-
-def test_feed_stop_requires_prompt_before_it():
-    # A stop before its session's phase prompt is not that prompt's stop.
-    events = [stop(10, "a"), prompt(11, "a", PHASE1), stop(12, "a")]
-    cli = only_cli(feed_of(events))
-    assert [e.kind for e in cli] == ["prompt", "stop"]
-    assert cli[1].ts == dt(12)
-
-
-def test_feed_interrupted_attribution():
-    lifecycle = [start(1, ts(0)), start(2, ts(10)), end(2, ts(20))]
-    events = [
-        tool_use(5, use_id="a"),
-        tool_use(10, use_id="b", name="AtBoundary"),
-        tool_use(15, use_id="c", name="Inside"),
-        tool_use(40, use_id="d", name="After"),
-    ]
-    feed = feed_of(events, lifecycle)
-    by_label = {e.label: e for e in feed if e.kind == "tool"}
-    assert by_label["Inside"].milestone == 2
-    assert by_label["AtBoundary"].milestone == 1
-    assert by_label["After"].milestone is None
-    start2 = [e for e in feed if e.kind == "milestone_start" and e.milestone == 2]
-    assert start2[0].milestone == 2
-
-
-def test_feed_milestone_events_carry_own_index_and_skip_bad_records():
-    lifecycle = [
-        start(1, ts(0)),
-        {"event_type": "MILESTONE_START", "milestone_index": 2, "timestamp": "not-a-time"},
-        {"event_type": "MILESTONE_START", "timestamp": ts(3)},
-        {"event_type": "MILESTONE_END", "milestone_index": 1, "status": "failed",
-         "timestamp": ts(5)},
-        {"event_type": "MILESTONE_END", "milestone_index": 1},
-    ]
-    feed = build_feed(lifecycle, [])
+    feed = build_feed(life, [])
     assert [(e.kind, e.milestone, e.label) for e in feed] == [
-        ("milestone_start", 1, ""),
-        ("milestone_end", 1, "failed"),
+        ("milestone_start", 1, ""), ("milestone_end", 1, "failed"),
     ]
 
 
-def test_feed_unparseable_cli_timestamp_emits_nothing():
-    assert only_cli(feed_of([tool_use("not-a-time")])) == []
-    assert only_cli(feed_of([{"type": "tool_use", "tool_name": "Read"}])) == []
-
-
-def test_feed_foreman_session_filtering():
-    events = _foreman_events() + [stop(14, None, foreman_session=False)]
-    events[-1].pop("session_id")
-    cli = only_cli(feed_of(events))
-    assert [(e.kind, e.label) for e in cli] == [("tool", "Read")]
-    for e in events:
-        e.pop("foreman_session")
-    cli = only_cli(feed_of(events))
-    assert [e.kind for e in cli] == ["tool", "tool", "tool", "prompt", "stop"]
-
-
-def test_feed_factory_field_names():
-    use = tool_use(10, use_id="a")
-    camel_use = {"type": "tool_use", "toolName": "Bash", "timestamp": ts(11)}
-    err = tool_result(12, use_id="a", is_error=True, tool_name="Edit")
-    camel_err = {"type": "tool_result", "toolName": "Bash", "isError": True,
-                 "is_error": True, "timestamp": ts(13)}
-    camel_only_flag = {"type": "tool_result", "toolName": "Bash", "isError": True,
-                       "timestamp": ts(14)}
-    cli = only_cli(feed_of([use, camel_use, err, camel_err, camel_only_flag]))
-    assert [(e.label, e.is_error) for e in cli] == [
-        ("Read", False), ("", False), ("Edit", True), ("", True),
+def foreman_records(flag):
+    recs = [
+        tool_use(1, "a", "t1"),
+        tool_use(2, "a", "t2"),
+        result(3, "a", "t2", is_error=True, tool_name="Bash"),
+        prompt(4, "x"),
+        {"type": "stop", "timestamp": ts(5)},
     ]
-    row = one_window([tool_use(10, use_id="a"), camel_only_flag])
-    assert row.errors == 0
+    if flag is not None:
+        recs[0]["foreman_session"] = True
+        for r in recs[1:]:
+            r["foreman_session"] = flag
+    return recs
 
 
-def test_feed_success_tool_result_emits_nothing():
-    events = [tool_use(10, use_id="a"), tool_result(11, use_id="a"),
-              tool_result(12, use_id="a", is_error=False)]
-    cli = only_cli(feed_of(events))
-    assert [e.kind for e in cli] == ["tool"]
+def test_foreman_session_false_is_omitted_missing_kept():
+    f = non_ms(build_feed([start(1, 0)], foreman_records(False)))
+    assert [(e.kind, e.ts) for e in f] == [("tool", at(1))]
+    f = non_ms(build_feed([start(1, 0)], foreman_records(None)))
+    assert [e.kind for e in f] == ["tool", "tool", "tool", "prompt", "stop"]
+    for odd in (None, 0, "false"):
+        recs = foreman_records(None)
+        for r in recs:
+            r["foreman_session"] = odd
+        assert len(non_ms(build_feed([start(1, 0)], recs))) == 5
 
 
-def test_feed_ordering_stable_among_ties_and_merged():
-    events = [
-        tool_use(20, use_id="1", name="Third"),
-        tool_use(10, use_id="2", name="First"),
-        tool_use(10, use_id="3", name="Second"),
+def test_unparseable_cli_timestamp_emits_nothing():
+    bad = tool_use(1)
+    bad["timestamp"] = "not-a-time"
+    assert build_feed([start(1, 0)], [bad]) == build_feed([start(1, 0)], [])
+    assert kinds(build_feed([start(1, 0)], [bad])) == []
+
+
+def test_tool_labels_use_tool_name_never_toolname():
+    cli = [
+        {"type": "tool_use", "toolName": "Zed", "timestamp": ts(1), "tool_use_id": "t"},
+        {"type": "tool_result", "toolName": "Zed", "is_error": True,
+         "timestamp": ts(2), "tool_use_id": "t"},
+        {"type": "tool_use", "tool_name": "Real", "toolName": "Zed",
+         "timestamp": ts(3), "tool_use_id": "u"},
     ]
-    feed = feed_of(events, [start(1, ts(15)), end(1, ts(30))])
-    assert [e.label for e in feed if e.kind == "tool"] == ["First", "Second", "Third"]
-    assert [e.kind for e in feed] == ["tool", "tool", "milestone_start", "tool", "milestone_end"]
-    assert feed[0].milestone is None
+    f = non_ms(build_feed([start(1, 0)], cli))
+    assert [e.label for e in f] == ["", "", "Real"]
+    assert f[1].is_error is True
 
 
-def test_load_feed_missing_and_unreadable(tmp_path):
+def test_isError_camelcase_is_not_an_error():
+    cli = [tool_use(1), result(2, isError=True)]
+    assert kinds(build_feed([start(1, 0)], cli)) == ["tool"]
+    assert build_rollup([start(1, 0)], cli)[0].errors == 0
+
+
+def test_cli_ties_keep_file_order_and_sort_is_chronological():
+    cli = [tool_use(5, tid="b", name="Second"), tool_use(1, tid="a", name="First"),
+           tool_use(5, tid="c", name="Third")]
+    f = non_ms(build_feed([start(1, 0)], cli))
+    assert [e.label for e in f] == ["First", "Second", "Third"]
+
+
+def test_load_feed_thread_and_missing(tmp_path):
     with pytest.raises(FileNotFoundError):
         load_feed(tmp_path)
-    claude = tmp_path / ".claude"
-    (claude / "thread.jsonl").mkdir(parents=True)
+    write_lines(tmp_path / ".claude" / "t1.jsonl", [start(1, 0)])
+    write_lines(tmp_path / ".claude" / "t2.jsonl", [start(2, 0), end(2, 5, 5.0)])
+    write_lines(tmp_path / ".claude" / "claude_code_events.jsonl", [tool_use(1)])
+    assert [e.milestone for e in load_feed(tmp_path, "t2")] == [2, 2, 2]
+    assert not (tmp_path / ".claude" / "nope.jsonl").exists()
+    with pytest.raises(FileNotFoundError):
+        load_feed(tmp_path, "nope")
+
+
+def test_load_feed_unreadable_stream_raises_oserror(tmp_path):
+    (tmp_path / ".claude" / "gamma-thread.jsonl").mkdir(parents=True)
     with pytest.raises(OSError):
         load_feed(tmp_path)
 
 
-def test_load_feed_on_tmp_copy_matches_fixture(tmp_path):
-    shutil.copytree(FIXTURE, tmp_path / "copy")
-    assert load_feed(tmp_path / "copy") == load_feed(FIXTURE)
+def test_source_names_no_watch_libraries():
+    import inspect
+
+    from delta_tui import app as app_mod
+
+    for mod in (app_mod, data):
+        src = inspect.getsource(mod).lower()
+        assert "watchdog" not in src and "inotify" not in src
