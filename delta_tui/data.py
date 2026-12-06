@@ -1,13 +1,14 @@
-"""Read-only data layer: parse a project's ``.claude/`` event streams into rollups.
+"""Read-only data layer: Directive Loop event streams -> milestone windows and rollups.
 
-Nothing in this module writes, creates, deletes or mutates a file. The sole
-file-open is :func:`read_jsonl`, which opens read-only.
+Every function here touches the filesystem only to read it: ``read_jsonl`` opens files for
+reading, ``resolve_event_sources`` and ``list_projects`` list and ``stat`` directories.
 """
 
 from __future__ import annotations
 
 import json
 import re
+from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -17,10 +18,10 @@ PHASE_SENTENCE = re.compile(r"This invocation is Phase (\d+)")
 TEST_COMMAND = re.compile(r"\bpytest\b(?![.-])")
 STALE_AFTER_S = 600.0
 
-_CLI_EVENTS_NAME = "claude_code_events.jsonl"
+CLI_EVENTS_NAME = "claude_code_events.jsonl"
 
 
-@dataclass(frozen=True)
+@dataclass
 class MilestoneWindow:
     index: int
     start: datetime
@@ -29,7 +30,7 @@ class MilestoneWindow:
     duration_s: float | None
 
 
-@dataclass(frozen=True)
+@dataclass
 class MilestoneRollup:
     index: int
     status: str
@@ -47,13 +48,11 @@ class MilestoneRollup:
     activity: str
 
 
-# --------------------------------------------------------------------------
-# Readers
-# --------------------------------------------------------------------------
+# --------------------------------------------------------------------------- readers
 
 
 def read_jsonl(path: Path) -> list[dict]:
-    """Read a JSONL file into a list of objects; the module's sole file-open."""
+    """Read a JSONL file: JSON-object lines only; a missing file is ``[]``."""
     records: list[dict] = []
     try:
         handle = open(path, "r", encoding="utf-8", errors="replace")
@@ -73,135 +72,106 @@ def read_jsonl(path: Path) -> list[dict]:
     return records
 
 
-def resolve_event_sources(
-    project_dir: Path, thread: str | None = None
-) -> tuple[Path, Path]:
-    """Return ``(lifecycle_path, cli_events_path)`` under ``project_dir/.claude``."""
-    claude_dir = project_dir / ".claude"
+def resolve_event_sources(project_dir: Path, thread: str | None = None) -> tuple[Path, Path]:
+    """Return ``(lifecycle_path, cli_events_path)`` for a project directory."""
+    claude_dir = Path(project_dir) / ".claude"
     if not claude_dir.is_dir():
         raise FileNotFoundError(f".claude directory not found: {claude_dir}")
-    cli_path = claude_dir / _CLI_EVENTS_NAME
+    cli_events_path = claude_dir / CLI_EVENTS_NAME
     if thread is not None:
         lifecycle_path = claude_dir / f"{thread}.jsonl"
         if not lifecycle_path.exists():
             raise FileNotFoundError(f"Lifecycle file not found: {lifecycle_path}")
-        return lifecycle_path, cli_path
-
-    best: Path | None = None
-    best_key: tuple[int, str] | None = None
-    for candidate in claude_dir.glob("*.jsonl"):
-        if candidate.name == _CLI_EVENTS_NAME:
+        return lifecycle_path, cli_events_path
+    best: tuple[float, str] | None = None
+    best_path: Path | None = None
+    for entry in claude_dir.iterdir():
+        if not entry.name.endswith(".jsonl") or entry.name == CLI_EVENTS_NAME:
             continue
         try:
-            mtime = candidate.stat().st_mtime_ns
+            mtime = entry.stat().st_mtime
         except OSError:
             continue
-        key = (mtime, candidate.name)
-        if best_key is None or key > best_key:
-            best, best_key = candidate, key
-    if best is None:
+        key = (mtime, entry.name)
+        if best is None or key > best:
+            best, best_path = key, entry
+    if best_path is None:
         raise FileNotFoundError(f"No lifecycle candidate found in {claude_dir}")
-    return best, cli_path
+    return best_path, cli_events_path
 
 
-# --------------------------------------------------------------------------
-# Timestamps and windows
-# --------------------------------------------------------------------------
+# --------------------------------------------------------------------------- windows
 
 
 def _parse_ts(value: object) -> datetime | None:
+    """Permissive timestamp parse: ``Z`` is UTC, offsets are kept, naive is UTC."""
     if not isinstance(value, str):
         return None
     text = value.strip()
-    if text.endswith(("Z", "z")):
+    if text[-1:] in ("Z", "z"):
         text = text[:-1] + "+00:00"
     try:
         parsed = datetime.fromisoformat(text)
     except ValueError:
         return None
-    if parsed.tzinfo is None:
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed
 
 
-def _duration_value(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        return float(value)
-    except (OverflowError, ValueError):
-        return None
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def milestone_windows(lifecycle: list[dict]) -> list[MilestoneWindow]:
-    """Pair ``MILESTONE_START`` / ``MILESTONE_END`` records into windows."""
-    done: list[MilestoneWindow] = []
-    open_windows: list[MilestoneWindow] = []
-
+    """Pair ``MILESTONE_START`` / ``MILESTONE_END`` records (in file order) into windows."""
+    windows: list[MilestoneWindow] = []
+    open_window: MilestoneWindow | None = None
     for record in lifecycle:
-        kind = record.get("event_type")
-        if kind not in ("MILESTONE_START", "MILESTONE_END"):
+        if not isinstance(record, dict):
             continue
-        index = record.get("milestone_index")
         ts = _parse_ts(record.get("timestamp"))
-        if index is None or ts is None:
+        index = record.get("milestone_index")
+        if ts is None or not isinstance(index, int) or isinstance(index, bool):
             continue
+        kind = record.get("event_type")
         if kind == "MILESTONE_START":
-            for win in open_windows:
-                done.append(
-                    MilestoneWindow(win.index, win.start, ts, "interrupted", None)
-                )
-            open_windows = [MilestoneWindow(index, ts, None, "", None)]
-        else:
-            for pos, win in enumerate(open_windows):
-                if win.index == index:
-                    status = record.get("status")
-                    done.append(
-                        MilestoneWindow(
-                            win.index,
-                            win.start,
-                            ts,
-                            status if isinstance(status, str) else "",
-                            _duration_value(record.get("duration_seconds")),
-                        )
-                    )
-                    del open_windows[pos]
-                    break
-
-    done.extend(open_windows)
-    done.sort(key=lambda w: w.start)
-    return done
+            if open_window is not None:
+                open_window.end = ts
+                open_window.status = "interrupted"
+                open_window.duration_s = None
+            open_window = MilestoneWindow(index=index, start=ts, end=None, status="", duration_s=None)
+            windows.append(open_window)
+        elif kind == "MILESTONE_END":
+            if open_window is None or open_window.index != index:
+                continue
+            open_window.end = ts
+            status = record.get("status")
+            open_window.status = status if isinstance(status, str) else ""
+            duration = record.get("duration_seconds")
+            open_window.duration_s = float(duration) if _is_number(duration) else None
+            open_window = None
+    windows.sort(key=lambda w: w.start)
+    return windows
 
 
 def prompt_phase(event: dict) -> int | None:
-    """Phase number named by the Foreman's sentence in ``prompt``, else ``None``."""
+    """The Foreman's phase number in a record's ``prompt``, else ``None``."""
+    if not isinstance(event, dict):
+        return None
     prompt = event.get("prompt")
     if not isinstance(prompt, str) or prompt.startswith(NOTICE_PREFIX):
         return None
     match = PHASE_SENTENCE.search(prompt)
     if match is None:
         return None
-    return int(match.group(1))
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
 
 
-# --------------------------------------------------------------------------
-# Rollup
-# --------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class _Rec:
-    ts: datetime
-    event: dict
-
-    @property
-    def type(self) -> object:
-        return self.event.get("type")
-
-    @property
-    def session(self) -> str | None:
-        sid = self.event.get("session_id")
-        return sid if isinstance(sid, str) else None
+# --------------------------------------------------------------------------- rollup
 
 
 def _is_test_run(event: dict) -> bool:
@@ -215,153 +185,154 @@ def _is_test_run(event: dict) -> bool:
 
 
 def _union(intervals: list[tuple[datetime, datetime]]) -> timedelta:
+    """Total length of the union of ``(start, end)`` intervals."""
     total = timedelta(0)
-    current_start: datetime | None = None
-    current_end: datetime | None = None
-    for lo, hi in sorted(intervals, key=lambda iv: iv[0]):
-        if hi < lo:
+    cur_start: datetime | None = None
+    cur_end: datetime | None = None
+    for start, end in sorted(intervals, key=lambda iv: (iv[0], iv[1])):
+        if end <= start:
             continue
-        if current_end is None or lo > current_end:
-            if current_start is not None and current_end is not None:
-                total += current_end - current_start
-            current_start, current_end = lo, hi
-        elif hi > current_end:
-            current_end = hi
-    if current_start is not None and current_end is not None:
-        total += current_end - current_start
+        if cur_end is None or start > cur_end:
+            if cur_start is not None and cur_end is not None:
+                total += cur_end - cur_start
+            cur_start, cur_end = start, end
+        elif end > cur_end:
+            cur_end = end
+    if cur_start is not None and cur_end is not None:
+        total += cur_end - cur_start
     return total
 
 
-def _rollup_row(
+def _window_row(
     window: MilestoneWindow,
-    recs: list[_Rec],
-    duration_s: float | None,
-    grow: tuple[str, datetime] | None,
-    activity_on: bool,
+    events: list[tuple[datetime, dict]],
+    now_eff: datetime | None,
 ) -> MilestoneRollup:
-    """One row from the window's records (already sorted by time, file order)."""
-    tool_calls = 0
-    phase_values: set[int] = set()
-    answered: dict[str, int] = {}
-    next_in_session: list[int | None] = [None] * len(recs)
-    last_seen: dict[str, int] = {}
-    last_pos: dict[str, int] = {}
-    # Phase session: sid -> (phase, prompt ts), from its earliest phase prompt.
-    sessions: dict[str, tuple[int, datetime]] = {}
+    """One rollup row. ``events`` are the window's CLI events in time order.
 
-    for pos, rec in enumerate(recs):
-        rtype = rec.type
-        sid = rec.session
-        if sid is not None:
-            if sid in last_seen:
-                next_in_session[last_seen[sid]] = pos
-            last_seen[sid] = pos
-            last_pos[sid] = pos
-        if rtype == "tool_use":
+    ``now_eff`` is not ``None`` only for a live open window (already clamped).
+    """
+    live = now_eff is not None
+
+    tool_calls = 0
+    errors = 0
+    phase_values: set[int] = set()
+    first_result: dict[str, datetime] = {}
+    session_ts: dict[str, list[datetime]] = {}
+    session_phase: dict[str, int] = {}
+    session_prompt_ts: dict[str, datetime] = {}
+
+    for ts, event in events:
+        kind = event.get("type")
+        sid = event.get("session_id")
+        if isinstance(sid, str):
+            session_ts.setdefault(sid, []).append(ts)
+        if kind == "tool_use":
             tool_calls += 1
-        elif rtype == "tool_result":
-            tid = rec.event.get("tool_use_id")
-            if isinstance(tid, str):
-                answered.setdefault(tid, pos)
-        elif rtype == "user_prompt_submit":
-            phase = prompt_phase(rec.event)
+        elif kind == "tool_result":
+            if event.get("is_error"):
+                errors += 1
+            tid = event.get("tool_use_id")
+            if isinstance(tid, str) and tid not in first_result:
+                first_result[tid] = ts
+        elif kind == "user_prompt_submit":
+            phase = prompt_phase(event)
             if phase is not None:
                 phase_values.add(phase)
-                if sid is not None and sid not in sessions:
-                    sessions[sid] = (phase, rec.ts)
+                if isinstance(sid, str) and sid not in session_phase:
+                    session_phase[sid] = phase
+                    session_prompt_ts[sid] = ts
 
-    errors = 0
-    for pos, rec in enumerate(recs):
-        if rec.type == "tool_result" and rec.event.get("is_error"):
+    for ts, event in events:
+        if event.get("type") != "tool_use":
+            continue
+        tid = event.get("tool_use_id")
+        sid = event.get("session_id")
+        if not isinstance(tid, str) or tid in first_result or not isinstance(sid, str):
+            continue
+        if session_ts[sid][-1] > ts:
             errors += 1
-        elif rec.type == "tool_use":
-            tid = rec.event.get("tool_use_id")
-            if (
-                isinstance(tid, str)
-                and tid not in answered
-                and next_in_session[pos] is not None
-            ):
-                errors += 1
 
-    # Spans of phase 1 and 2 sessions.
-    spans: dict[str, tuple[datetime, datetime]] = {}
-    for sid, (phase, start_ts) in sessions.items():
-        if phase not in (1, 2):
-            continue
-        end_ts = recs[last_pos[sid]].ts
-        if grow is not None and grow[0] == sid:
-            end_ts = max(end_ts, grow[1])
-        spans[sid] = (start_ts, max(start_ts, end_ts))
+    latest_event = events[-1][1] if events else None
+    live_sid: str | None = None
+    if live and latest_event is not None and latest_event.get("type") != "stop":
+        candidate = latest_event.get("session_id")
+        if isinstance(candidate, str):
+            live_sid = candidate
 
-    phase_td: dict[int, timedelta | None] = {}
-    llm_td: dict[int, timedelta | None] = {}
-    test_td: dict[int, timedelta | None] = {}
-    for phase in (1, 2):
-        sids = [sid for sid in spans if sessions[sid][0] == phase]
-        if not sids:
-            phase_td[phase] = llm_td[phase] = test_td[phase] = None
+    # Phase sessions: span, tool intervals.
+    spans: dict[int, list[tuple[datetime, datetime]]] = {1: [], 2: []}
+    all_calls: dict[int, list[tuple[datetime, datetime]]] = {1: [], 2: []}
+    test_calls: dict[int, list[tuple[datetime, datetime]]] = {1: [], 2: []}
+    id_missing: dict[int, bool] = {1: False, 2: False}
+    for sid, phase in session_phase.items():
+        if phase not in spans:
             continue
-        phase_len = _union([spans[sid] for sid in sids])
-        phase_td[phase] = phase_len
-        tool_ivs: list[tuple[datetime, datetime]] = []
-        test_ivs: list[tuple[datetime, datetime]] = []
-        valid = True
-        for pos, rec in enumerate(recs):
-            if rec.type != "tool_use" or rec.session not in sids:
+        span_start = session_prompt_ts[sid]
+        span_end = now_eff if sid == live_sid and now_eff is not None else session_ts[sid][-1]
+        spans[phase].append((span_start, span_end))
+        sts = session_ts[sid]
+        for ts, event in events:
+            if event.get("type") != "tool_use" or event.get("session_id") != sid:
                 continue
-            tid = rec.event.get("tool_use_id")
+            tid = event.get("tool_use_id")
             if not isinstance(tid, str):
-                valid = False
-                break
-            span_lo, span_hi = spans[rec.session]
-            if tid in answered:
-                end_ts = recs[answered[tid]].ts
-            elif next_in_session[pos] is not None:
-                end_ts = recs[next_in_session[pos]].ts
-            else:
-                end_ts = span_hi
-            lo = max(rec.ts, span_lo)
-            hi = min(end_ts, span_hi)
-            if hi < lo:
-                hi = lo
-            tool_ivs.append((lo, hi))
-            if _is_test_run(rec.event):
-                test_ivs.append((lo, hi))
-        if not valid:
-            llm_td[phase] = test_td[phase] = None
-            continue
-        llm_td[phase] = phase_len - _union(tool_ivs)
-        test_td[phase] = _union(test_ivs)
-
-    def secs(value: timedelta | None) -> float | None:
-        return None if value is None else value.total_seconds()
-
-    other_s: float | None = None
-    if duration_s is not None:
-        usable = True
-        parts = timedelta(0)
-        for phase in (1, 2):
-            if phase_td[phase] is None:
+                id_missing[phase] = True
                 continue
-            if llm_td[phase] is None or test_td[phase] is None:
-                usable = False
-                break
-            parts += llm_td[phase] + test_td[phase]
-        if usable:
-            other_s = duration_s - parts.total_seconds()
+            if tid in first_result:
+                end = first_result[tid]
+            else:
+                pos = bisect_right(sts, ts)
+                end = sts[pos] if pos < len(sts) else span_end
+            interval = (max(ts, span_start), min(end, span_end))
+            all_calls[phase].append(interval)
+            if _is_test_run(event):
+                test_calls[phase].append(interval)
+
+    phase_s: dict[int, float | None] = {}
+    llm_s: dict[int, float | None] = {}
+    test_s: dict[int, float | None] = {}
+    parts = timedelta(0)
+    any_missing_split = False
+    for phase in (1, 2):
+        if not spans[phase]:
+            phase_s[phase] = llm_s[phase] = test_s[phase] = None
+            continue
+        total_td = _union(spans[phase])
+        phase_s[phase] = total_td.total_seconds()
+        if id_missing[phase]:
+            llm_s[phase] = test_s[phase] = None
+            any_missing_split = True
+            continue
+        test_td = _union(test_calls[phase])
+        llm_td = total_td - _union(all_calls[phase])
+        llm_s[phase] = llm_td.total_seconds()
+        test_s[phase] = test_td.total_seconds()
+        parts += llm_td + test_td
+
+    if window.end is not None:
+        duration_s = window.duration_s
+    elif live and now_eff is not None:
+        duration_s = (now_eff - window.start).total_seconds()
+    else:
+        duration_s = None
+
+    if duration_s is None or any_missing_split:
+        other_s = None
+    else:
+        other_s = duration_s - parts.total_seconds()
 
     activity = ""
-    if activity_on:
+    if live:
         activity = "Other"
-        if recs:
-            latest = recs[-1]
-            sid = latest.session
-            if sid in spans:
-                phase = sessions[sid][0]
-                if latest.type == "tool_use":
-                    if _is_test_run(latest.event):
+        if latest_event is not None and latest_event.get("type") != "stop":
+            sid = latest_event.get("session_id")
+            phase = session_phase.get(sid) if isinstance(sid, str) else None
+            if phase in (1, 2):
+                if latest_event.get("type") == "tool_use":
+                    if _is_test_run(latest_event):
                         activity = f"P{phase} Test"
-                elif latest.type != "stop":
+                else:
                     activity = f"P{phase} LLM"
 
     return MilestoneRollup(
@@ -371,12 +342,12 @@ def _rollup_row(
         tool_calls=tool_calls,
         errors=errors,
         phases=len(phase_values),
-        phase1_s=secs(phase_td[1]),
-        phase2_s=secs(phase_td[2]),
-        p1_llm_s=secs(llm_td[1]),
-        p1_test_s=secs(test_td[1]),
-        p2_llm_s=secs(llm_td[2]),
-        p2_test_s=secs(test_td[2]),
+        phase1_s=phase_s[1],
+        phase2_s=phase_s[2],
+        p1_llm_s=llm_s[1],
+        p1_test_s=test_s[1],
+        p2_llm_s=llm_s[2],
+        p2_test_s=test_s[2],
         other_s=other_s,
         activity=activity,
     )
@@ -387,67 +358,61 @@ def build_rollup(
     cli_events: list[dict],
     now: datetime | None = None,
 ) -> list[MilestoneRollup]:
-    """One :class:`MilestoneRollup` per milestone window, in window order."""
+    """One rollup row per milestone window, in window order."""
     windows = milestone_windows(lifecycle)
-    stamped: list[_Rec] = []
+    if now is not None and now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+
+    stamped: list[tuple[datetime, dict]] = []
     for event in cli_events:
-        if event.get("foreman_session") is False:
+        if not isinstance(event, dict) or event.get("foreman_session") is False:
             continue
         ts = _parse_ts(event.get("timestamp"))
         if ts is None:
             continue
-        stamped.append(_Rec(ts, event))
-
-    if now is not None and now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
+        stamped.append((ts, event))
+    stamped.sort(key=lambda pair: pair[0])  # stable: ties keep file order
 
     rows: list[MilestoneRollup] = []
     for window in windows:
-        recs = [
-            rec
-            for rec in stamped
-            if rec.ts >= window.start and (window.end is None or rec.ts <= window.end)
+        events = [
+            (ts, event)
+            for ts, event in stamped
+            if ts >= window.start and (window.end is None or ts <= window.end)
         ]
-        recs.sort(key=lambda rec: rec.ts)  # stable: file order among equals
-
-        if window.end is not None or now is None:
-            rows.append(_rollup_row(window, recs, window.duration_s, None, False))
-            continue
-
-        latest_ts = max([window.start] + [rec.ts for rec in recs])
-        if (now - latest_ts).total_seconds() > STALE_AFTER_S:
-            row = _rollup_row(window, recs, None, None, False)
-            rows.append(
-                MilestoneRollup(**{**row.__dict__, "activity": "(stale)"})
-            )
-            continue
-
-        now_eff = max(now, latest_ts)
-        grow: tuple[str, datetime] | None = None
-        if recs and recs[-1].type != "stop" and recs[-1].session is not None:
-            grow = (recs[-1].session, now_eff)
-        duration_s = (now_eff - window.start).total_seconds()
-        rows.append(_rollup_row(window, recs, duration_s, grow, True))
+        now_eff: datetime | None = None
+        stale = False
+        if window.end is None and now is not None:
+            latest_ts = events[-1][0] if events else window.start
+            latest_ts = max(latest_ts, window.start)
+            if (now - latest_ts).total_seconds() > STALE_AFTER_S:
+                stale = True
+            else:
+                now_eff = max(now, latest_ts)
+        row = _window_row(window, events, now_eff)
+        if stale:
+            row.activity = "(stale)"
+        rows.append(row)
     return rows
 
 
 def load_rollup(
-    project_dir: Path, thread: str | None = None, now: datetime | None = None
+    project_dir: Path,
+    thread: str | None = None,
+    now: datetime | None = None,
 ) -> list[MilestoneRollup]:
-    """Resolve the streams under ``project_dir``, read them and build the rollup."""
-    lifecycle_path, cli_path = resolve_event_sources(project_dir, thread)
-    return build_rollup(read_jsonl(lifecycle_path), read_jsonl(cli_path), now)
+    """Resolve, read and roll up a project's event streams."""
+    lifecycle_path, cli_events_path = resolve_event_sources(project_dir, thread)
+    lifecycle = read_jsonl(lifecycle_path)
+    cli_events = read_jsonl(cli_events_path)
+    return build_rollup(lifecycle, cli_events, now)
 
 
-# --------------------------------------------------------------------------
-# Build-workspace discovery
-# --------------------------------------------------------------------------
+# --------------------------------------------------------------------------- projects
 
 
 @dataclass
 class ProjectInfo:
-    """One project directory under a workspace root."""
-
     name: str
     path: Path
     milestones: int
@@ -455,68 +420,69 @@ class ProjectInfo:
     modified: float
 
 
-def _newest_stream_mtime(claude_dir: Path) -> float:
-    """Newest ``st_mtime`` across ``claude_dir/*.jsonl``; ``0.0`` if none."""
+def _newest_mtime(claude_dir: Path) -> float:
+    """Newest ``st_mtime`` among ``claude_dir/*.jsonl``; ``0.0`` if none or unreadable."""
     newest = 0.0
-    for candidate in claude_dir.glob("*.jsonl"):
-        try:
-            mtime = candidate.stat().st_mtime
-        except OSError:
-            continue
-        if mtime > newest:
-            newest = mtime
-    return newest
+    found = False
+    try:
+        for entry in claude_dir.iterdir():
+            if not entry.name.endswith(".jsonl"):
+                continue
+            try:
+                mtime = entry.stat().st_mtime
+            except OSError:
+                continue
+            if not found or mtime > newest:
+                newest, found = mtime, True
+    except OSError:
+        return newest if found else 0.0
+    return newest if found else 0.0
 
 
 def list_projects(root: Path) -> list[ProjectInfo]:
-    """Discover the projects (subdirectories holding ``.claude/``) under ``root``.
+    """One ``ProjectInfo`` per immediate subdirectory of ``root`` holding a ``.claude/``.
 
-    Newest ``.claude/*.jsonl`` first, ties by name. Raises ``OSError`` only if
-    ``root`` itself cannot be listed.
+    Newest stream first, ties by name. A failure reading one project degrades that project only;
+    an ``OSError`` listing ``root`` itself propagates. Never writes.
     """
-    entries = sorted(root.iterdir())
+    root = Path(root)
+    children = sorted(root.iterdir(), key=lambda p: p.name)
     projects: list[ProjectInfo] = []
-    for entry in entries:
-        claude_dir = entry / ".claude"
+    for child in children:
+        claude_dir = child / ".claude"
         try:
-            if not entry.is_dir() or not claude_dir.is_dir():
+            if not child.is_dir() or not claude_dir.is_dir():
                 continue
         except OSError:
             continue
+        modified = _newest_mtime(claude_dir)
         milestones = 0
         latest_status = ""
-        modified = 0.0
         try:
-            modified = _newest_stream_mtime(claude_dir)
-            windows = load_rollup(entry, thread=None)
-            milestones = len(windows)
-            if windows:
-                latest_status = windows[-1].status or ""
+            rollups = load_rollup(child, thread=None)
         except OSError:
-            milestones = 0
-            latest_status = ""
+            rollups = []
+        milestones = len(rollups)
+        if rollups:
+            latest_status = rollups[-1].status
         projects.append(
             ProjectInfo(
-                name=entry.name,
-                path=entry,
+                name=child.name,
+                path=child,
                 milestones=milestones,
                 latest_status=latest_status,
                 modified=modified,
             )
         )
-    projects.sort(key=lambda p: (-p.modified, p.name))
+    projects.sort(key=lambda info: (-info.modified, info.name))
     return projects
 
 
-# --------------------------------------------------------------------------
-# Chronological feed
-# --------------------------------------------------------------------------
+# --------------------------------------------------------------------------- feed
 
 
 @dataclass
 class FollowEvent:
-    """One line of the chronological feed."""
-
     kind: str  # "milestone_start"|"milestone_end"|"tool"|"write"|"prompt"|"stop"
     ts: datetime
     milestone: int | None
@@ -526,117 +492,103 @@ class FollowEvent:
 
 
 def attribute_milestone(ts: datetime, windows: list[MilestoneWindow]) -> int | None:
-    """Index of the first window, in start order, with ``start <= ts <= end``."""
+    """Index of the first window (in start order) with ``start <= ts <= end``, else ``None``."""
     for window in sorted(windows, key=lambda w: w.start):
         if window.start <= ts and (window.end is None or ts <= window.end):
             return window.index
     return None
 
 
-def _label(value: object) -> str:
-    return value if isinstance(value, str) else ""
+def _tool_label(record: dict) -> str:
+    name = record.get("tool_name")
+    return name if isinstance(name, str) else ""
 
 
 def _write_label(record: dict) -> str | None:
-    """Comma-joined basenames of a ``tool_use``'s ``str`` write paths, or ``None``."""
+    """The ``", "``-joined non-empty basenames of a record's ``str`` ``writes``, else ``None``."""
     writes = record.get("writes")
     if not isinstance(writes, list):
         return None
     names = [Path(p).name for p in writes if isinstance(p, str)]
-    if not names:
-        return None
-    return ", ".join(names)
+    names = [n for n in names if n]
+    return ", ".join(names) if names else None
 
 
 def build_feed(lifecycle: list[dict], cli_events: list[dict]) -> list[FollowEvent]:
-    """Merge lifecycle and CLI records into one list of events sorted by ``ts``."""
+    """Merge lifecycle and CLI records into one chronological list of ``FollowEvent``."""
     windows = milestone_windows(lifecycle)
     feed: list[FollowEvent] = []
 
     for record in lifecycle:
-        kind = record.get("event_type")
-        if kind not in ("MILESTONE_START", "MILESTONE_END"):
+        if not isinstance(record, dict):
             continue
-        index = record.get("milestone_index")
         ts = _parse_ts(record.get("timestamp"))
-        if index is None or ts is None:
+        index = record.get("milestone_index")
+        if ts is None or not isinstance(index, int) or isinstance(index, bool):
             continue
+        kind = record.get("event_type")
         if kind == "MILESTONE_START":
-            feed.append(FollowEvent("milestone_start", ts, index))
-        else:
+            feed.append(FollowEvent("milestone_start", ts, index, ""))
+        elif kind == "MILESTONE_END":
+            status = record.get("status")
             feed.append(
-                FollowEvent("milestone_end", ts, index, label=_label(record.get("status")))
+                FollowEvent("milestone_end", ts, index, status if isinstance(status, str) else "")
             )
 
-    stamped: list[_Rec] = []
-    for event in cli_events:
-        if event.get("foreman_session") is False:
+    stamped: list[tuple[datetime, dict]] = []
+    for record in cli_events:
+        if not isinstance(record, dict) or record.get("foreman_session") is False:
             continue
-        ts = _parse_ts(event.get("timestamp"))
+        ts = _parse_ts(record.get("timestamp"))
         if ts is None:
             continue
-        stamped.append(_Rec(ts, event))
-    stamped.sort(key=lambda rec: rec.ts)  # stable: file order among ties
+        stamped.append((ts, record))
+    stamped.sort(key=lambda pair: pair[0])  # stable: ties keep file order
 
-    # A phase prompt pairs with the earliest later ``stop`` of its session.
-    paired_stops: set[int] = set()
-    for pos, rec in enumerate(stamped):
-        if rec.type != "user_prompt_submit" or rec.session is None:
+    write_labels: dict[str, str] = {}
+    for _, record in stamped:
+        tid = record.get("tool_use_id")
+        if record.get("type") != "tool_use" or not isinstance(tid, str) or tid in write_labels:
             continue
-        if prompt_phase(rec.event) is None:
-            continue
-        for later in range(pos + 1, len(stamped)):
-            cand = stamped[later]
-            if cand.type == "stop" and cand.session == rec.session:
-                paired_stops.add(later)
-                break
+        label = _write_label(record)
+        if label is not None:
+            write_labels[tid] = label
 
-    # Label of each writing ``tool_use``, by id; the earliest result consumes it.
-    pending_writes: dict[str, str] = {}
-    for rec in stamped:
-        if rec.type != "tool_use":
-            continue
-        tid = rec.event.get("tool_use_id")
-        label = _write_label(rec.event)
-        if isinstance(tid, str) and label is not None:
-            pending_writes.setdefault(tid, label)
+    answered: set[str] = set()
+    pending_stop: set[str] = set()
+    for ts, record in stamped:
+        milestone = attribute_milestone(ts, windows)
+        kind = record.get("type")
+        if kind == "tool_use":
+            feed.append(FollowEvent("tool", ts, milestone, _tool_label(record)))
+        elif kind == "tool_result":
+            if record.get("is_error"):
+                feed.append(FollowEvent("tool", ts, milestone, _tool_label(record), is_error=True))
+            tid = record.get("tool_use_id")
+            if isinstance(tid, str) and tid in write_labels and tid not in answered:
+                answered.add(tid)
+                feed.append(FollowEvent("write", ts, milestone, write_labels[tid]))
+        elif kind == "user_prompt_submit":
+            phase = prompt_phase(record)
+            if phase is None:
+                continue
+            feed.append(FollowEvent("prompt", ts, milestone, phase=phase))
+            sid = record.get("session_id")
+            if isinstance(sid, str):
+                pending_stop.add(sid)
+        elif kind == "stop":
+            sid = record.get("session_id")
+            if sid is None:
+                feed.append(FollowEvent("stop", ts, milestone))
+            elif isinstance(sid, str) and sid in pending_stop:
+                pending_stop.discard(sid)
+                feed.append(FollowEvent("stop", ts, milestone))
 
-    for pos, rec in enumerate(stamped):
-        milestone = attribute_milestone(rec.ts, windows)
-        event = rec.event
-        if rec.type == "tool_use":
-            feed.append(
-                FollowEvent("tool", rec.ts, milestone, label=_label(event.get("tool_name")))
-            )
-        elif rec.type == "tool_result":
-            if event.get("is_error"):
-                feed.append(
-                    FollowEvent(
-                        "tool",
-                        rec.ts,
-                        milestone,
-                        label=_label(event.get("tool_name")),
-                        is_error=True,
-                    )
-                )
-            tid = event.get("tool_use_id")
-            if isinstance(tid, str) and tid in pending_writes:
-                feed.append(
-                    FollowEvent("write", rec.ts, milestone, label=pending_writes.pop(tid))
-                )
-        elif rec.type == "user_prompt_submit":
-            phase = prompt_phase(event)
-            if phase is not None:
-                feed.append(FollowEvent("prompt", rec.ts, milestone, phase=phase))
-        elif rec.type == "stop":
-            if rec.session is None or pos in paired_stops:
-                feed.append(FollowEvent("stop", rec.ts, milestone))
-
-    feed.sort(key=lambda e: e.ts)  # stable: lifecycle, then CLI in emission order
+    feed.sort(key=lambda event: event.ts)  # stable: lifecycle first on ties
     return feed
 
 
 def load_feed(project_dir: Path, thread: str | None = None) -> list[FollowEvent]:
-    """Resolve the streams under ``project_dir``, read them and build the feed."""
-    lifecycle_path, cli_path = resolve_event_sources(project_dir, thread)
-    return build_feed(read_jsonl(lifecycle_path), read_jsonl(cli_path))
+    """Resolve, read and merge a project's event streams into a feed."""
+    lifecycle_path, cli_events_path = resolve_event_sources(project_dir, thread=thread)
+    return build_feed(read_jsonl(lifecycle_path), read_jsonl(cli_events_path))

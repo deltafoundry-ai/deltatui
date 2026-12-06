@@ -1,6 +1,6 @@
 [project]
 name = "deltatui"
-version = "0.3.0"
+version = "0.3.1"
 description = "A read-only terminal UI for Directive Loop builds."
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]

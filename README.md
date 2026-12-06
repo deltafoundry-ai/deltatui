@@ -24,8 +24,8 @@ shows three screens:
   notice shows nothing. It opens on the newest event and follows new ones at the bottom;
   once you scroll up, it holds still until you scroll back down.
 
-It re-reads when you press `r` and every second by default. It never writes and never controls
-a build. A stream that is missing or cannot be read does not crash a screen: the rollup and the
+The screen in view re-reads when you press `r` and every second by default; a screen another
+covers waits until you return to it. It never writes and never controls a build. A stream that is missing or cannot be read does not crash a screen: the rollup and the
 feed show one explanatory row, and the browser lists that build with no milestones.
 
 ## Run

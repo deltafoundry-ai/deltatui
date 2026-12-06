@@ -15,9 +15,6 @@ the refresh model: its manual-`r` baseline maps to M2, its bounded interval poll
 Project Architect's verification gate, intentionally mapped to no milestone — the coding
 agent does not run it. §9 is the framework interface every reader honours.)
 
-**Every milestone's tests** read nothing outside `tests/`, `delta_tui/` and their own `tmp_path`
-(§7.1): NO test reads `scaffold/` or any other repository path.
-
 **Milestones:**
 
 1. **M1 - Read-Only Data Layer (Covers Contract §4.1 + §4.1.1 + §4.1.2 + §5.1).** Author
@@ -25,7 +22,8 @@ agent does not run it. §9 is the framework interface every reader honours.)
    dataclasses `MilestoneWindow` and `MilestoneRollup` (§4.1.1, exact fields and order),
    and the readers `read_jsonl` / `resolve_event_sources` / `milestone_windows` /
    `prompt_phase` / `build_rollup` / `load_rollup` (§4.1.2), the eight names of
-   `delta_tui/__init__.py`'s `__all__` (§8). `prompt_phase` reads `N` from the
+   `delta_tui/__init__.py`'s `__all__` (§8; its test checks MEMBERSHIP, which M3 and M4 extend,
+   NEVER an exact list). `prompt_phase` reads `N` from the
    Foreman's sentence `This invocation is Phase <N>` in a record's `prompt` (§9); any other
    prompt (a `<task-notification>` notice, EVEN one that quotes the sentence; a typed prompt; no `prompt`) is NO phase (`None`). `read_jsonl` is the sole file-open and opens
    read-only as UTF-8 with `errors="replace"` (an undecodable byte never raises); a missing file returns `[]` and any other `OSError` propagates, and an
@@ -43,8 +41,9 @@ agent does not run it. §9 is the framework interface every reader honours.)
    unparseable `timestamp` counts as absent;
    `build_rollup(lifecycle, cli_events, now=None)` counts tool_calls / errors (a `tool_result`
    with a truthy `is_error`, never `isError` — the framework's field names, §9; PLUS a call no
-   result answers that has a LATER record in its session, NOT one that is its session's latest
-   NOR one with no `session_id`)
+   result answers that has a LATER record in its session (a LATER timestamp: an equal one is NOT
+   later, whatever the file order), NOT one that is its session's latest NOR one with no
+   `session_id`)
    / phases per window (the number of DISTINCT
    `prompt_phase` values, never a prompt count: a `None` prompt counts toward none, a retried
    phase counts once), and counts NO CLI event whose
@@ -55,7 +54,7 @@ agent does not run it. §9 is the framework interface every reader honours.)
    phase's time is the UNION of its sessions' spans; EACH phase (1 AND 2) is split into
    `pN_llm_s` / `pN_test_s`: a call is paired with its result by `tool_use_id` ONLY, NEVER by
    order (a `tool_use` without a `str` one makes THAT phase's split `None`); with no result it ends at
-   its session's NEXT record, and only with none at the span end (the first that EXISTS, in
+   its session's NEXT record (the earliest with a LATER timestamp), and only with none at the span end (the first that EXISTS, in
    that order, NOT the earliest of the three); it is clipped to the span;
    a test run is a `Bash` call whose `tool_input` `command` matches
    `TEST_COMMAND = re.compile(r"\bpytest\b(?![.-])")` (`cat pytest.ini` is NOT); intervals are
@@ -64,11 +63,11 @@ agent does not run it. §9 is the framework interface every reader honours.)
    converted ONCE, `other_s` being `duration_s` minus that sum (NEVER a chain of float
    subtractions), so the five add up EXACTLY to `duration_s`. With `now`
    given ONLY the open window changes: MORE than `STALE_AFTER_S = 600.0` past its latest record (exactly at it is NOT stale)
-   it is the `now=None` row with `activity == "(stale)"`; else `duration_s = now − start` (`now` taken no earlier than the latest record), the
+   it is the `now=None` row with `activity == "(stale)"`; else `duration_s = now − start` (`now` taken no earlier than the latest record), ONLY the
    session holding the latest record (among equal timestamps the LAST in the file) runs to `now` unless that record is a `stop`, and
    `activity` names the growing cell (`P<N> LLM` / `P<N> Test` for Phases 1 and 2 ONLY / `Other`); with `now=None`
    `activity` is `""`. `load_rollup(project_dir, thread=None, now=None)` is
-   the single "pull the workflow data" entry. The module never writes. Tests are
+   the single "pull the workflow data" entry. The module never writes. Its tests read NOTHING outside `tests/`, `delta_tui/` and their own `tmp_path` (NEVER `scaffold/`). Tests are
    fixture-backed (`tests/fixtures/sample_run/`, which comes with the template: read it,
    never write or regenerate it) and assert the fixture files are
    unchanged after `load_rollup` (read-only), the window pairing incl. the open window and an
@@ -115,8 +114,9 @@ agent does not run it. §9 is the framework interface every reader honours.)
    duration → `-`, set duration → `"{:.1f}s"`, an open window's included; `p1_llm_s`,
    `p1_test_s`, `p2_llm_s`, `p2_test_s`, `other_s` `None` → `-`, else `"{:.0f}s"`; an
    `OSError` (`FileNotFoundError` included) degrades to ONE explanatory row with the exact ten-cell layout
-   `table.add_row("-", str(exc), "-", "-", "-", "-", "-", "-", "-", "-")` — `str(exc)` in the `Status`
-   column, `-` in the other nine — never a crash), and
+   `table.add_row("-", Text(str(exc)), "-", "-", "-", "-", "-", "-", "-", "-")` — the message as a
+   `rich.text.Text` in the `Status` column (NEVER a plain `str`, which Textual parses as markup:
+   a path holding `[/x]` would crash), `-` in the other nine — never a crash), and
    `action_refresh` that re-reads by calling `_load` — the manual `r` force-refresh
    baseline (the bounded interval poll is layered on in M4, §4.7). `DeltaTuiApp(App)`
    (`TITLE = "Delta TUI"`) pushes a single `RollupScreen`. `parse_arguments(argv)` (`prog="deltatui"`) with
@@ -125,7 +125,7 @@ agent does not run it. §9 is the framework interface every reader honours.)
    sync `main(argv) -> int`
    (`build_app(argv).run()` then `return 0`) with `if __name__ == "__main__":
    sys.exit(main())` — sync because the body awaits nothing (§5.3), NOT `async def main`.
-   Tests are headless via `async with app.run_test() as pilot`: mounted row_count equals
+   Its tests read NOTHING outside `tests/`, `delta_tui/` and their own `tmp_path` (NEVER `scaffold/`). Tests are headless via `async with app.run_test() as pilot`: mounted row_count equals
    the fixture window count; `await pilot.press("r")` leaves the table populated
    (idempotent read), and an `END` appended after mount shows in its row after `r`; a `.claude`-less `tmp_path` yields the explanatory row, not a crash, and once
    the stream appears `r` shows its windows (the row gone);
@@ -157,8 +157,8 @@ agent does not run it. §9 is the framework interface every reader honours.)
    `latest_status`, else `(open)` if `milestones > 0`, else `(none)`), then re-seats it with
    the module-level `_restore_cursor(table, prev: Coordinate | None)` (row clamped; `None`
    leaves it) (empty root →
-   one `f"(no projects under {self.root})"` row: the path, never the text `<root>`; a root that
-   cannot be listed → one `f"(cannot list {self.root})"` row),
+   one `Text(f"(no projects under {self.root})")` row: the path, never the text `<root>`; a root that
+   cannot be listed → one `Text(f"(cannot list {self.root})")` row; each a `Text`, NEVER a plain `str`),
    `on_mount`'s one `set_interval(interval, self._load)` iff `interval > 0`, `("r",refresh)`, and
    `on_data_table_row_selected` → `push_screen(RollupScreen(info.path, …))`; a keyless row
    (the empty-root row) selects nothing; `RollupScreen` gains `("escape","back","Back")` →
@@ -171,7 +171,7 @@ agent does not run it. §9 is the framework interface every reader honours.)
    default `"."`→`None`; `DeltaTuiApp` and `RollupScreen` gain `refresh_interval`, which
    `build_app` passes in both modes; `DeltaTuiApp` gains `root` and keeps `**kwargs` (passed
    to `App.__init__`); `build_app` opens on
-   `RollupScreen` when `--project` is given, else `SelectionScreen(root)`. Tests
+   `RollupScreen` when `--project` is given, else `SelectionScreen(root)`. Its tests read NOTHING outside `tests/`, `delta_tui/` and their own `tmp_path` (NEVER `scaffold/`). Tests
    (fixture `tests/fixtures/sample_root/`, ≥2 project dirs): `list_projects` returns
    both newest-first with filled counts (`alpha` 2 / `complete`, `beta` 1 / `""`; the order on a
    `tmp_path` copy whose streams `os.utime` dates, never the fixtures), skips a non-`.claude` subdir, leaves fixtures
@@ -200,7 +200,7 @@ agent does not run it. §9 is the framework interface every reader honours.)
    with `start <= ts <= end`, whatever order the list comes in: it SORTS) + `build_feed` (chronological merge — milestone start/end
    carrying the record's OWN `milestone_index` (never `attribute_milestone`), `tool_use`→tool labelled with its `tool_name` (never
    `toolName`, §9), error `tool_result`→`is_error` tool labelled with ITS `tool_name`,
-   while a SUCCESSFUL `tool_result` emits NO `tool`; the EARLIEST result answering a `tool_use` whose `writes` lists a `str` path → ONE `write` (label: the basenames of its `str` paths ONLY, `", "`-joined; NEVER one per result), ONLY on a result (NO result → NO write), `user_prompt_submit`→prompt with
+   while a SUCCESSFUL `tool_result` emits NO `tool`; the EARLIEST result answering a `tool_use` whose `writes` lists a `str` path → ONE `write` (label: the NON-EMPTY basenames of its `str` paths ONLY, `", "`-joined; an empty basename (`""`, `"/"`) names nothing, and none left → NO write; NEVER one per result), ONLY on a result (NO result → NO write), `user_prompt_submit`→prompt with
    `phase = prompt_phase(record)` (M1) — a prompt whose `prompt_phase` is `None` (a notice, a
    typed prompt) emits NOTHING, and there is NO ordinal and NO cap — and `stop`→stop ONLY as the
    first `stop` of a phase prompt's `session_id` after it (every other `stop` with a `session_id`
@@ -208,20 +208,24 @@ agent does not run it. §9 is the framework interface every reader honours.)
    sorted by `ts`; a CLI event whose `foreman_session` is `false` emits NOTHING, a missing key is
    kept) + `load_feed`, the four added to `delta_tui/__init__.py`'s `__all__` (§8).
    Extend `delta_tui/app.py` with `FeedScreen(Screen)`: a `#feed` `DataTable` (`cursor_type="none"`;
-   columns `Time / M# / Event`; a `write` renders `✎ <label>`), a `self._seen` cursor, `_load` that APPENDS ONLY events past
+   columns `Time / M# / Event`; a `write` renders `✎ <label>`), a `self._seen` cursor that NEVER decreases
+   (`max` of itself and the new length: a stream that shrinks and regrows appends no row twice), `_load` that APPENDS ONLY events past
    `_seen` (never `clear()`s — append-only so scroll survives; per-kind labels, a prompt
    `↓ Phase n · <name>` with `PHASE_NAMES = {1: "Implement", 2: "Retrospective"}` and `↓ Phase n`
    for an unnamed `n`; follows its
    bottom: reads `is_vertical_scroll_end` BEFORE appending and, if true, `scroll_end(animate=False)`
    after, so a view scrolled up is NOT moved by an append;
-   `OSError` (`FileNotFoundError` included)→one explanatory row, appended ONCE per run of failing loads — a
+   `OSError` (`FileNotFoundError` included)→one explanatory row (its message a `Text`), appended ONCE per run of failing loads — a
    success ends the run, the next failure appends one again), `("r",refresh)` + `("escape",
-   "app.pop_screen")`, pushed from `RollupScreen`'s new `("f","feed")` binding.
+   "app.pop_screen")`, pushed from `RollupScreen`'s new `("f","feed")` binding, placed BEFORE
+   `escape` (`RollupScreen.BINDINGS`: `r`, `q`, `f`, `escape`).
    Auto-refresh (§4.7): `--refresh-interval` is M3's (do NOT add it again; `0`=manual-only),
    and `FeedScreen` takes it too; `RollupScreen` and `FeedScreen` call
    `set_interval(interval, self._load)` in `on_mount` iff `interval > 0` (same `_load`
-   as `r`); `SelectionScreen`'s timer is M3's (do NOT add a second); `main` stays sync. §5.4:
-   the sole runtime dep stays `textual` — NO watchdog/inotify/async-IO dependency. Tests
+   as `r`); `SelectionScreen`'s timer is M3's (do NOT add a second); EACH screen keeps its
+   `Timer` and PAUSES it while another screen is pushed over it (`ScreenSuspend`), resuming it
+   when active again (`ScreenResume`), so a covered screen re-reads NOTHING; `main` stays sync. §5.4:
+   the sole runtime dep stays `textual` — NO watchdog/inotify/async-IO dependency. Its tests read NOTHING outside `tests/`, `delta_tui/` and their own `tmp_path` (NEVER `scaffold/`). Tests
    (`tests/test_data.py`, `tests/test_app.py`):
    `build_feed` on `sample_run` (error emits `is_error`, read-only) and on synthetic records
    (`sample_run` has neither: a success `tool_result` emits no `tool`; §7.1 (31)'s `writes` records → `tool`, then `write` only when a result answers; §7.1's phase records:
@@ -252,5 +256,5 @@ agent does not run it. §9 is the framework interface every reader honours.)
    `#rollup` is `cursor_type="none"` (inert summary, no misleading cursor), and so is
    `FeedScreen` `#feed` (inert read-out; append-only, never `clear()`s). Each carried case is a
    test of every clause it states.
-   *Carry:* §7.1 [Feed data] (30)–(38); §7.1 [Feed screen] (39)–(47); §7.1 [Auto-refresh] (48)–(52)
+   *Carry:* §7.1 [Feed data] (30)–(38); §7.1 [The framework's field names] (74)–(76); §7.1 [Feed screen] (39)–(47); §7.1 [Auto-refresh] (48)–(52)
    `@produces: DeltaTui/data.feed` `@produces: DeltaTui/app.feed_screen` `@produces: DeltaTui/app.auto_refresh`
