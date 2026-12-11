@@ -99,9 +99,11 @@ data layer's and are not rendered.
   order. Each `MILESTONE_START` first ends every window still open: that milestone was
   interrupted (the Foreman writes no `END` for a killed milestone), so its window ends at this
   `START`'s timestamp, with `status="interrupted"` and `duration_s=None`. A `MILESTONE_END`
-  closes the open window of its `milestone_index`, which takes the `END`'s `status`, and its
-  `duration_seconds` as a `float` when that is an `int` or a `float` (not a `bool`), else
-  `duration_s=None`; an `END` with no open window for its index (one already interrupted
+  closes the open window of its `milestone_index`, which takes the `END`'s `status` when that is
+  a `str` (any other `status`, a missing one included, gives `""`), and its
+  `duration_seconds` as a `float` when that is an `int` or a `float` (not a `bool`) that has
+  one, else `duration_s=None` (an `int` too large for a `float`, such as `10**400`, included: no
+  `OverflowError` escapes); an `END` with no open window for its index (one already interrupted
   included) is discarded. A window still open after the last record is open (`end=None`,
   `status=""`, `duration_s=None`). So windows never overlap: an interrupted window's end is the
   next window's start. Records with no `timestamp` or no `milestone_index` are skipped. The
@@ -217,7 +219,9 @@ add the other two.
   `load_rollup(project_dir, thread, now=datetime.now(timezone.utc))`, adds one row per
   `MilestoneRollup` (a plain redraw; no cursor to preserve). The status cell is `status`, or
   for an open window (empty `status`) its `activity` (`P1 LLM`, `P1 Test`, `P2 LLM`,
-  `P2 Test`, `Other` or `(stale)`), or `(open)` when `activity` is `""` too. A `None`
+  `P2 Test`, `Other` or `(stale)`), or `(open)` when `activity` is `""` too, as a `Text`: every
+  cell whose text is read from a build (a stream field, a path, a project's name) is a `Text`, on
+  every screen, for the reason the error row below gives. A `None`
   `duration_s` renders `-`, and a set one `"{:.1f}s"`, an open window's included. The last
   five cells render `p1_llm_s`, `p1_test_s`, `p2_llm_s`, `p2_test_s` and `other_s`: `None` as
   `-`, a value as `"{:.0f}s"`. If
@@ -297,7 +301,7 @@ class ProjectInfo:
   helper: re-seats the cursor at `prev`, its row clamped into the table's rows; `None` or an
   empty table leaves the cursor as it is.
 - `def _load(self)` — captures `table.cursor_coordinate`, clears the table, calls `list_projects(root)`,
-  adds one row per `ProjectInfo` (`name`, `str(milestones)`, and the status cell: `latest_status`
+  adds one row per `ProjectInfo` (`Text(name)`, `str(milestones)`, and the status cell, a `Text`: `latest_status`
   when set, `(open)` when it is `""` and `milestones > 0` (the newest window is still open, so
   the build is running), `(none)` when there are no windows)
   keyed on the project `name`, and re-seats the cursor with `_restore_cursor(table, prev)` (§4.7
@@ -400,7 +404,8 @@ class FollowEvent:
   `◼ END (<status>)` / `· <tool>` / `✗ <tool>` when `is_error` / `✎ <label>` for a `write` /
   `↓ Phase n · <name>` / `stop`), where `<name>` is `PHASE_NAMES[n]`, a module constant
   `PHASE_NAMES = {1: "Implement", 2: "Retrospective"}`; a prompt whose `n` it does not name
-  reads `↓ Phase n`. An `OSError` (`FileNotFoundError` included) appends one explanatory row,
+  reads `↓ Phase n`. The `Event` cell is a `Text`, whatever the kind (§4.2.1): a status, a tool
+  name or a file name shows as written. An `OSError` (`FileNotFoundError` included) appends one explanatory row,
   `("-", "-", Text(str(exc)))` (a `Text`, for the reason §4.2.1 gives), and appends nothing more.
   That row is appended ONCE per run of failing loads: while loads keep failing, no further
   row is appended; a successful load ends the run (it appends the events past `_seen`), and
@@ -563,7 +568,8 @@ core Textual. Dev-only deps are `pytest`, `pytest-asyncio`, and `pytest-timeout`
        `This invocation is Phase 2` gives `None`. REQUIRED, by
        property, in one window: a Phase-1 prompt (session `a`), a notice (`a`), a Phase-1 prompt in
        session `b` (a retry), a Phase-2 prompt (`c`) and a prompt with no `prompt` key give
-       `phases == 2`.
+       `phases == 2`. REQUIRED, by property: a prompt holding `This invocation is Phase 12` gives
+       `12`.
   (57) `build_rollup` returns one row per window, in order, with the fixture's
        expected values (the committed `sample_run` fixture yields exactly three rows):
 
@@ -595,8 +601,8 @@ core Textual. Dev-only deps are `pytest`, `pytest-asyncio`, and `pytest-timeout`
        `START 2`'s timestamp as `"interrupted"` with `duration_s` `None`, window 2 complete with
        its own `END`'s values, and no third window: the late `END 1` is discarded.
   (61) **An unparseable timestamp (§4.1.2)** — REQUIRED, by property: a `MILESTONE_START` whose
-       `timestamp` is `"not-a-time"` yields no window, and a CLI `tool_use` with that timestamp is
-       counted in no rollup row (its feed half is (38)).
+       `timestamp` is `"not-a-time"` yields no window, and so does one with no `milestone_index`;
+       a CLI `tool_use` with that timestamp is counted in no rollup row (its feed half is (38)).
   (62) **The three `FileNotFoundError` messages (§4.1.2)** — REQUIRED, by property: each of the
        three conditions raises with its exact message, the `<…>` filled with the path; a `.claude`
        that is a regular file raises the first message, with no `thread` and with one (e.g.
@@ -604,7 +610,12 @@ core Textual. Dev-only deps are `pytest`, `pytest-asyncio`, and `pytest-timeout`
   (63) **Read-only:** capture the fixture files' bytes and `st_mtime_ns` before and after
        `load_rollup`; assert they are unchanged.
   (64) REQUIRED, by property: a matched `END` whose `duration_seconds` is `"12.5"`, `true`, `null`
-       or a list gives that window `duration_s` `None`, its `status` kept; an `int` `7` gives `7.0`.
+       or a list gives that window `duration_s` `None`, its `status` kept; an `int` `7` gives `7.0`;
+       the `int` `10**400` (valid JSON, too large for a `float`) gives `None`, not a raise.
+       REQUIRED, by property: a matched `END` whose `status` is absent, `null`, `5`, `true` or a
+       list gives that window `status == ""`. REQUIRED, by property: a matched `END` whose
+       `duration_seconds` is `1e400` (a JSON float, read as `inf`) raises nothing in `load_rollup`
+       or `list_projects`: its row has `duration_s == inf`.
 - **The phase times (§4.1.2)** — REQUIRED, by property, each in one window (times in seconds
   from its `START`; `a`, `b`, `c` are sessions; `x→y` is a `tool_use` at `x` and its
   `tool_result`, same `tool_use_id`, at `y`):
@@ -645,7 +656,9 @@ core Textual. Dev-only deps are `pytest`, `pytest-asyncio`, and `pytest-timeout`
       `tool_input` is `null` or the string `ls` (not an object; no raise).
   (6) A typed prompt in `a` at 0, Phase 1 in `a` at 15 and a `stop` at 70 give
       `phase1_s == 55.0`: a session's earliest prompt WITH a `prompt_phase` names its phase,
-      whatever prompt came before it. A Phase-1 prompt with no `session_id` at 0 and a `stop` in
+      whatever prompt came before it. Phase 1 in `a` at 0, Phase 2 in `a` at 20 and a `stop` at 50
+      give `phase1_s == 50.0` and `phase2_s` `None`: a later phase prompt does not rename the
+      session. A Phase-1 prompt with no `session_id` at 0 and a `stop` in
       `a` at 50 give `phases == 1` and `phase1_s` `None`: a phase prompt with no session opens no
       span.
 - **The open row on the clock (§4.1.2)** — REQUIRED, by property, each on a window opened at
@@ -654,10 +667,15 @@ core Textual. Dev-only deps are `pytest`, `pytest-asyncio`, and `pytest-timeout`
       `p1_test_s == 20.0` and `now` 60 gives `30.0`, with `duration_s` `50.0` / `60.0`,
       `p1_llm_s == 30.0`, `other_s == 0.0` and `activity == "P1 Test"`; `now=None` gives
       `phase1_s == 30.0`, `p1_test_s == 0.0`, `duration_s` and `other_s` `None`, and
-      `activity == ""`.
-  (8) The same records with `now` past the cap (`30 + STALE_AFTER_S + 1`) give the
-      `now=None` row with `activity == "(stale)"`; one second inside the cap gives `"P1 Test"`,
-      and so does `now` exactly `STALE_AFTER_S` past it (stale is MORE than the cap).
+      `activity == ""`. REQUIRED, by property: the same call followed by a `Read` 40→45 in `a`, at
+      `now` 60, gives `p1_test_s == 10.0`, `p1_llm_s == 45.0`, `other_s == 5.0`,
+      `activity == "P1 LLM"` and `errors == 1`: a call with no result but a later record ends at
+      that record, in the session that runs to `now` as in any other.
+  (8) The same records with `now` 631 (past the cap: `STALE_AFTER_S = 600.0` after the call at
+      30) give the `now=None` row with `activity == "(stale)"`; `now` 629 gives `"P1 Test"`, and
+      so does `now` 630, exactly at the cap (stale is MORE than the cap). A window with no record
+      at all is measured from its `START`: `now` 601 gives `"(stale)"` and `now` 600 gives
+      `"Other"`.
   (9) `activity` is `"Other"` with no record, `"P1 LLM"` after a Phase-1 prompt and after a
       `Read`'s result, `"P1 Test"` for (7), `"Other"` for an unanswered `Read` and after a `stop`,
       `"P2 LLM"` after a Phase-2 prompt that follows a Phase-1 `stop`, `"P2 Test"` for an
@@ -698,7 +716,9 @@ core Textual. Dev-only deps are `pytest`, `pytest-asyncio`, and `pytest-timeout`
        `tool_use` inside window 2, `END 2`, no `END 1`), the interrupted window's `#rollup` row shows
        `Status` `interrupted` and `Duration` `-`.
   (70) REQUIRED, by property: a complete window whose `END` has `duration_seconds` `"12.5"` renders
-       `Duration` `-`, not a crash. REQUIRED, by property: `DeltaTuiApp.TITLE == "Delta TUI"`.
+       `Duration` `-`, not a crash, and so does one whose `duration_seconds` is `10**400`; `r` then
+       re-reads it the same way. REQUIRED, by property: an `END` whose `status` is `a[/x]b` renders
+       `Status` `a[/x]b`, as written, and one whose `status` is `5` renders its row, not a crash. REQUIRED, by property: `DeltaTuiApp.TITLE == "Delta TUI"`.
   (71) REQUIRED, by property: the columns are `M#`, `Status`, `Duration`, `Tools`, `Errors`,
        `P1 LLM`, `P1 Test`, `P2 LLM`, `P2 Test`, `Other`, and the fixture's first row renders
        `1`, `complete`, `42.5s`, `2`, `2`, `0s`, `0s`, `-`, `-`, `42s`.
@@ -761,13 +781,17 @@ core Textual. Dev-only deps are `pytest`, `pytest-asyncio`, and `pytest-timeout`
        its `check_action("back", ())` is `False`.
   (26) REQUIRED, by property: the status cell reads `(open)` for `sample_root`'s `beta` (one
        window, still open), `(none)` for a project whose `.claude/` holds no stream, and
-       `complete` for `alpha`.
+       `complete` for `alpha`. REQUIRED, by property: beside `alpha` and `beta`, a project named
+       `p[b]q` whose one window's `END` has `status` `a[/x]b` and `duration_seconds` `10**400`
+       shows `p[b]q` and `a[/x]b` as written, and `r` re-reads all three rows. REQUIRED, by
+       property: a project whose one window's `END` has `status` `5` shows its row, not a crash.
   (27) REQUIRED, by property: `SelectionScreen(root)`, `RollupScreen(project_dir)` and
-       `DeltaTuiApp()`, built without `refresh_interval`, each hold `refresh_interval == 1.0`.
+       `DeltaTuiApp()`, built without `refresh_interval`, each hold `refresh_interval == 1.0`; and `DeltaTuiApp()` holds `project_dir is None`.
   (28) REQUIRED, by property: `DeltaTuiApp(root=Path("."), ansi_color=True)` holds
        `ansi_color` true (`**kwargs` reach `App.__init__`). REQUIRED, by property:
        `build_app(["--project", "rel"])` holds `project_dir == Path("rel")`: the path as given,
-       not resolved.
+       not resolved. REQUIRED, by property: `build_app(["--root", "/r"])` holds
+       `root == Path("/r")`, a `Path`, not the string.
   (29) REQUIRED, by property: `--help` prints a usage line beginning `usage: deltatui `, and
        each of the four flags with its help text (§4.2.2, §4.4).
 - **Feed data (§4.5)** — `build_feed` and `load_feed`, on `sample_run` where an item says so
@@ -775,7 +799,10 @@ core Textual. Dev-only deps are `pytest`, `pytest-asyncio`, and `pytest-timeout`
   prompt per window):
   (30) `build_feed` on `sample_run` returns events in `ts` order, and its error `tool_result`
        contributes exactly one `tool` event, with `is_error=True`. `load_feed` leaves the
-       fixture unchanged (read-only).
+       fixture unchanged (read-only). REQUIRED, by property: in a `.claude/` holding two lifecycle
+       streams, `t1.jsonl` (`START 1`) and `t2.jsonl` (`START 2`, `END 2`), each made newest in turn
+       by `os.utime`, `load_feed(project, "t1")` gives milestone events for `M1` only and
+       `load_feed(project, "t2")` for `M2` only.
   (31) A successful `tool_result` contributes NO `tool` event. REQUIRED, by property: a Bash
        `tool_use` whose `writes` is `["/b/tests/test_x.py", "/b/conftest.py"]`, answered by a
        successful result 1 s later, gives `tool` (`Bash`) and then a `write` at the result's
@@ -784,7 +811,8 @@ core Textual. Dev-only deps are `pytest`, `pytest-asyncio`, and `pytest-timeout`
        a list, no `write`. Answered by two successful results, 1 s and 2 s after it, it gives one
        `write`, at the first. With `writes` `[7, "/b/x.py"]`, the `write` is labelled `x.py`; with
        `[7]`, there is no `write`. With `[""]`, `["/"]` or `["", "/"]` there is no `write`, and with
-       `["", "/b/x.py"]` the `write` is labelled `x.py`.
+       `["", "/b/x.py"]` the `write` is labelled `x.py`. Answered only by a successful result whose
+       `tool_use_id` is another call's, it gives only the `tool`: no `write`.
   (32) REQUIRED, by property, on one window's records in this order: a Phase-1 prompt
        (session `a`), a `tool_use` (`a`), a `stop` (`a`), a notice (`a`), a `tool_use` (`a`), a
        `stop` (`a`), a Phase-2 prompt (`b`) and a `stop` (`b`): the feed's non-milestone events
@@ -793,7 +821,13 @@ core Textual. Dev-only deps are `pytest`, `pytest-asyncio`, and `pytest-timeout`
        prompt, emit nothing, and a `stop` with no `session_id` after them emits `stop`.
   (34) REQUIRED, by property: a Phase-1 prompt (session `a`), a notice (`a`) and a `stop`
        (`a`) give `prompt`, `stop`; a `stop` (`x`), a typed prompt (`x`) and a `stop` (`x`) add
-       nothing.
+       nothing. REQUIRED, by property: a `stop` (`a`) at 1, a Phase-1 prompt (`a`) at 2 and a `stop`
+       (`a`) at 3 give `prompt` at 2 and `stop` at 3: a `stop` before its session's phase prompt
+       emits nothing. REQUIRED, by property: a Phase-1 prompt (`a`) at 1, a `stop` (`a`) at 2, a
+       Phase-2 prompt (`a`) at 3 and a `stop` (`a`) at 4 give `prompt`, `stop`, `prompt`, `stop`:
+       each phase prompt gets its own `stop`. REQUIRED, by property: a `stop` (`a`) at 2 written
+       in the file before a Phase-1 prompt (`a`) at 1 gives `prompt`, `stop`: records are paired
+       in `ts` order, not file order.
   (35) In one window, a Phase-1 prompt (session `a`), a notice (`a`), a Phase-1 prompt in
        session `b` (a retry), a Phase-2 prompt (`c`) and a prompt with no `prompt` key: the
        feed's `phase` values are `[1, 1, 2]`.
@@ -818,7 +852,8 @@ core Textual. Dev-only deps are `pytest`, `pytest-asyncio`, and `pytest-timeout`
        only as `toolName` gets the empty label `""`.
   (75) an error `tool_result`'s feed event carries that record's `tool_name` as its label
        (on `sample_run`: exactly one error event, labelled `Edit`); an `is_error: true` record
-       that names its tool only as `toolName` gives an error event labelled `""`.
+       that names its tool only as `toolName` gives an error event labelled `""`; a `tool_result`
+       with only `isError: true` gives no `tool` event.
   (76) `build_rollup` counts a `tool_result` as an error by `is_error` alone: a record
        with only `isError: true` is not counted.
 - **Feed screen (§4.6)** — headless pilot; each REQUIRED item is specified by the PROPERTY it
@@ -827,10 +862,19 @@ core Textual. Dev-only deps are `pytest`, `pytest-asyncio`, and `pytest-timeout`
        appends nothing (row_count unchanged — incremental, no duplication); `f` from a
        `RollupScreen` pushes a `FeedScreen`; `q` on the feed reaches `App.action_quit`.
        REQUIRED, by property: `RollupScreen.BINDINGS`' keys are `r`, `q`, `f`, `escape`, in that
-       order.
+       order, and `FeedScreen.BINDINGS`' are `r`, `q`, `escape`, in that order. REQUIRED, by
+       property: `FeedScreen(project_dir)`, built without `refresh_interval`, holds
+       `refresh_interval == 1.0`. REQUIRED, by
+       property: with two lifecycle streams, `one.jsonl` (`START 1`) and `two.jsonl` (`START 7`,
+       made newest by `os.utime`), `--thread one` and `f` open a feed whose first row's `M#` is
+       `M1`.
   (40) REQUIRED, by property: prompts naming Phases 1, 2 and 3 render `↓ Phase 1 · Implement`,
        `↓ Phase 2 · Retrospective` and `↓ Phase 3`. REQUIRED, by property: a `write` event
-       labelled `test_x.py, conftest.py` renders `✎ test_x.py, conftest.py`.
+       labelled `test_x.py, conftest.py` renders `✎ test_x.py, conftest.py`. REQUIRED, by
+       property: a `stop` renders `stop`, and a `tool_use` after the last window's `END` renders
+       `M#` `-`. REQUIRED, by property, each shown as written: an `END` whose `status` is `a[/x]b`
+       renders `◼ END (a[/x]b)`, a `tool_use` whose `tool_name` is `a[/x]b` renders `· a[/x]b`, and
+       a Bash call whose `writes` is `["/b/app/[id].tsx"]`, answered, renders `✎ [id].tsx`.
   (41) REQUIRED, by property: a stream that shrinks removes no row: after the hook log is
        emptied and `r` is pressed, the row count is unchanged. When the hook log is then
        restored and `r` is pressed, the rows are unchanged again (no row appended twice); one
@@ -838,13 +882,15 @@ core Textual. Dev-only deps are `pytest`, `pytest-asyncio`, and `pytest-timeout`
   (42) REQUIRED, by property (§8): `delta_tui.__all__` names no screen class (`RollupScreen`,
        `SelectionScreen`, `FeedScreen`). REQUIRED, by property (§4.5): `FollowEvent`'s fields
        are `kind`, `ts`, `milestone`, `label`, `phase`, `is_error`, in that order, and assigning
-       one on an instance does not raise (a plain dataclass, not frozen).
+       one on an instance does not raise (a plain dataclass, not frozen). `FollowEvent("stop", ts,
+       None)` holds `label == ""`, `phase is None` and `is_error is False`.
   (43) REQUIRED, by property (§4.6), on a feed with more rows than fit in the pilot's screen
        (read the scroll position after `await pilot.pause()`, since `scroll_end` lands after a
        refresh): after mount, `scroll_y == max_scroll_y > 0`; after events are appended and `r`
        is pressed, it is at the new `max_scroll_y`; after `up`, an append and `r` leave
        `scroll_y` unchanged; after `ctrl+end`, an append and `r` bring it to the new
-       `max_scroll_y`.
+       `max_scroll_y`. REQUIRED, by property: at the bottom, a failed load (the `.claude/` moved
+       away) and `r` leave `scroll_y == max_scroll_y`, the error row in view.
   (44) The error row (§4.6), REQUIRED, by property: a feed on a `tmp_path` with no `.claude`
        shows one row after mount and still one after two more `r` presses. REQUIRED, by
        property: on a project path holding a closing markup tag (`<tmp_path>/a[/x]b`), the row
@@ -910,8 +956,11 @@ fixed by amending this contract, never by editing the built code.
    active again, with its cursor on that project.
 4. **Packaging.** In a fresh virtual environment, `pip install -e .` succeeds, and
    `deltatui --help` exits 0 and prints each of the four flags with its help text.
-5. **Human Verification Gate (Post-QA).**
-   - **Trigger:** steps 1–4 pass.
+5. **Test names.** In every module under the build's `tests/`, an `ast` walk finds no name
+   defined twice by a `def` or an `async def`, at module level or within one class: Python keeps
+   only the second, so the first is never collected, and nothing else reports it.
+6. **Human Verification Gate (Post-QA).**
+   - **Trigger:** steps 1–5 pass.
    - **Action:** in a real terminal, run the build's own `deltatui`
      (`<build>/.venv/bin/deltatui --root <framework>/data`) while another framework build runs.
      That build is a fresh to-do subject build (the `TodoCli` directive, built unchanged and never
