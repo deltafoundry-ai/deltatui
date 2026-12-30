@@ -1,4 +1,4 @@
-"""deltatui — a read-only terminal UI over Directive Loop builds."""
+"""deltatui: a read-only terminal UI over Directive Loop builds."""
 
 from delta_tui.data import (
     FollowEvent,
@@ -13,6 +13,7 @@ from delta_tui.data import (
     load_rollup,
     milestone_windows,
     prompt_phase,
+    read_declarations,
     read_jsonl,
     resolve_event_sources,
 )
@@ -24,6 +25,7 @@ __all__ = [
     "resolve_event_sources",
     "milestone_windows",
     "prompt_phase",
+    "read_declarations",
     "build_rollup",
     "load_rollup",
     "ProjectInfo",

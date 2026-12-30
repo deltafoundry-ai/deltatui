@@ -2,16 +2,18 @@
 
 A **read-only terminal UI** for Directive Loop builds. It reads each build's `.claude/` event
 streams (the Foreman's milestone-lifecycle JSONL and the hook log `claude_code_events.jsonl`) and
-shows three screens:
+its retrospective, `.ai/RETROSPECTIVE.md`, and shows three screens:
 
 - **Browser:** the builds under a root, most recently active first, with each one's milestone
   count and latest status.
-- **Rollup:** one build's milestones: status, duration, tool calls and errors, then where the
-  time went. Each phase is split into `LLM` time (the session in no tool call: the model's
+- **Rollup:** one build's milestones: status, duration, tool calls, errors and declarations, then
+  where the time went. `Decl` counts the places where the coding agent found the milestone silent
+  and chose for itself, from its retrospective entry: `0` means it declared none, `-` that there
+  is no entry to count yet, and `?` that the entry lacks the section that would say. Each phase is split into `LLM` time (the session in no tool call: the model's
   turns and Claude Code's own work) and `Test` time (Bash calls that run pytest): `P1 LLM`,
   `P1 Test`, `P2 LLM`, `P2 Test`. `Other` is the rest of the duration: other tool calls, and
   the time between phases. Overlapping calls count once, so a row's five times add up to its
-  duration. A call that never got a result (a refused command, say) ends at its session's next
+  duration; if two runs of one milestone overlapped, `Other` can be negative. A call that never got a result (a refused command, say) ends at its session's next
   record and counts as an error. The running milestone's row runs on the clock: its duration
   and the cell of the running activity grow each second, and its status names that cell
   (`P1 LLM`, `P1 Test`, `P2 LLM`, `P2 Test` or `Other`), or reads `(stale)` once nothing has
@@ -21,12 +23,14 @@ shows three screens:
   calls, and each Foreman phase's start (`↓ Phase 1 · Implement`, `↓ Phase 2 · Retrospective`)
   and end (`stop`). A shell command that wrote files in the build shows them once its call has
   run (`✎ test_x.py, conftest.py`); a call that never ran shows no write. A background-task
-  notice shows nothing. It opens on the newest event and follows new ones at the bottom;
-  once you scroll up, it holds still until you scroll back down.
+  notice shows nothing. Each event's time is in your local time zone. The feed opens on the
+  newest event and follows new ones at the bottom; once you scroll up, it holds still until you
+  scroll back down.
 
 The screen in view re-reads when you press `r` and every second by default; a screen another
 covers waits until you return to it. It never writes and never controls a build. A stream that is missing or cannot be read does not crash a screen: the rollup and the
 feed show one explanatory row, and the browser lists that build with no milestones.
+A retrospective that is missing or cannot be read shows `-` in every `Decl` cell.
 
 ## Run
 
@@ -51,7 +55,7 @@ opened from the browser) · `r` refresh · `q` quit.
 
 ```
 delta_tui/__init__.py   # exports the data models and readers
-delta_tui/data.py       # read-only readers: the rollup, build discovery, the event feed
+delta_tui/data.py       # read-only readers: the rollup, declarations, build discovery, the event feed
 delta_tui/app.py        # the Textual app: browser, rollup and feed screens, the refresh model
 tests/                  # fixture-backed data tests and headless pilot tests
 scaffold/tui/           # the template a build starts from, its test fixtures included

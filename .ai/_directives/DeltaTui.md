@@ -1,7 +1,7 @@
 # Strategic Directive: DeltaTui
 
 The directive for `deltatui`: a **read-only terminal UI** over Directive Loop builds. It reads
-each build's `.claude/` event streams and shows a browser of the builds under a root, a
+each build's `.claude/` event streams and its retrospective, and shows a browser of the builds under a root, a
 per-milestone rollup of one build, and a chronological feed of its events, re-read on `r` and on
 a bounded interval poll. It never writes and never controls a build.
 
